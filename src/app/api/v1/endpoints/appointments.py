@@ -41,6 +41,13 @@ def _to_out(appointment: Appointment, person: Person | None = None) -> Appointme
         original_appointment_id=appointment.original_appointment_id,
         notes=appointment.notes,
         created_by_call_id=appointment.created_by_call_id,
+        day_before_response=appointment.day_before_response,
+        day_before_responded_at=appointment.day_before_responded_at,
+        morning_response=appointment.morning_response,
+        morning_responded_at=appointment.morning_responded_at,
+        confirmed_at=appointment.confirmed_at,
+        confirmed_by_call_id=appointment.confirmed_by_call_id,
+        needs_followup=appointment.needs_followup,
         created_at=appointment.created_at,
         updated_at=appointment.updated_at,
     )

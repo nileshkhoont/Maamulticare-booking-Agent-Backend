@@ -20,6 +20,12 @@ ignore_missing_imports = true
 disallow_untyped_defs = false
 warn_unused_ignores = true
 
+[tool.pyrefly]
+preset = "basic"
+
+[tool.pyrefly.errors]
+bad-argument-type = false
+
 [tool.pytest.ini_options]
 pythonpath = ["src"]
 asyncio_mode = "auto"

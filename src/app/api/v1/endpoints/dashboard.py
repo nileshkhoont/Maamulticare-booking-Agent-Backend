@@ -20,6 +20,9 @@ async def get_dashboard_stats(_: Admin = Depends(get_current_admin)) -> Dashboar
     rescheduled = await Appointment.find(
         Appointment.is_deleted == False, Appointment.status == AppointmentStatus.rescheduled  # noqa: E712
     ).count()
+    confirmed = await Appointment.find(
+        Appointment.is_deleted == False, Appointment.status == AppointmentStatus.confirmed  # noqa: E712
+    ).count()
     cancelled = await Appointment.find(
         Appointment.is_deleted == False, Appointment.status == AppointmentStatus.cancelled  # noqa: E712
     ).count()
@@ -45,6 +48,7 @@ async def get_dashboard_stats(_: Admin = Depends(get_current_admin)) -> Dashboar
     return DashboardStats(
         booked_appointments=booked,
         rescheduled_appointments=rescheduled,
+        confirmed_appointments=confirmed,
         cancelled_appointments=cancelled,
         inbound_calls=inbound,
         outbound_calls=outbound,

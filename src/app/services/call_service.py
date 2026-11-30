@@ -2,7 +2,14 @@ from datetime import datetime, timedelta
 
 from beanie.operators import Set
 
-from app.core.constants import CallOutcome, CallScheduleStatus, CallStatus, CallType, Direction
+from app.core.constants import (
+    CallOutcome,
+    CallPurpose,
+    CallScheduleStatus,
+    CallStatus,
+    CallType,
+    Direction,
+)
 from app.core.exceptions import EdesyIntegrationError
 from app.core.logging import get_logger
 from app.integrations.edesy.client import edesy_client
@@ -27,6 +34,8 @@ _DISPOSITION_TO_OUTCOME: dict[str, CallOutcome] = {
     "callback_scheduled": CallOutcome.callback_requested,
     "appointment_booked": CallOutcome.appointment_booked,
     "appointment_rescheduled": CallOutcome.appointment_rescheduled,
+    "appointment_confirmed": CallOutcome.appointment_confirmed,
+    "confirmation_declined": CallOutcome.confirmation_declined,
     "no_action": CallOutcome.no_action_taken,
     "no_action_taken": CallOutcome.no_action_taken,
 }
@@ -118,7 +127,15 @@ class CallService:
             if schedule:
                 person_id = schedule.person_id
                 appointment_id = schedule.appointment_id
-                call_type = CallType.outbound_admin_scheduled
+                call_type = (
+                    CallType.outbound_reminder
+                    if schedule.call_purpose
+                    in (
+                        CallPurpose.appointment_reminder_day_before,
+                        CallPurpose.appointment_reminder_morning,
+                    )
+                    else CallType.outbound_admin_scheduled
+                )
                 direction = Direction.outbound
             else:
                 # Inbound — no pre-existing call_schedules row. Identify (or create a placeholder)

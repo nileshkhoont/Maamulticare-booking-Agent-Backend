@@ -11,7 +11,7 @@ from datetime import UTC, datetime
 from beanie.operators import Set
 
 from app.core.config import settings
-from app.core.constants import CallScheduleStatus
+from app.core.constants import CallPurpose, CallScheduleStatus
 from app.core.exceptions import EdesyIntegrationError
 from app.core.logging import get_logger
 from app.db.mongodb import close_db, connect_db
@@ -47,7 +47,13 @@ async def dispatch_due_calls_once() -> int:
         )
 
     dispatched = 0
-    due = await call_schedule_repository.list_due(datetime.now(UTC))
+    due = await call_schedule_repository.list_due(
+        datetime.now(UTC),
+        exclude_purposes=[
+            CallPurpose.appointment_reminder_day_before,
+            CallPurpose.appointment_reminder_morning,
+        ],
+    )
     for candidate in due:
         # Atomic pending -> in_progress claim (also stamps dispatched_at). If it returns None,
         # another overlapping tick already claimed this row, or an admin cancelled it since

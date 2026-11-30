@@ -1,0 +1,5 @@
+# Pyrefly static type checker configuration
+preset = "basic"
+
+[errors]
+bad-argument-type = false

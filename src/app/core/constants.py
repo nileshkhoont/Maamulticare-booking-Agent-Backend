@@ -10,6 +10,7 @@ class AdminRole(str, Enum):
 class AppointmentStatus(str, Enum):
     booked = "booked"
     rescheduled = "rescheduled"
+    confirmed = "confirmed"
     cancelled = "cancelled"
     completed = "completed"
     no_show = "no_show"
@@ -71,6 +72,7 @@ class WhatsAppNotificationStatus(str, Enum):
 class CallType(str, Enum):
     inbound = "inbound"
     outbound_admin_scheduled = "outbound_admin_scheduled"
+    outbound_reminder = "outbound_reminder"
 
 
 class Direction(str, Enum):
@@ -89,6 +91,8 @@ class CallStatus(str, Enum):
 class CallOutcome(str, Enum):
     appointment_booked = "appointment_booked"
     appointment_rescheduled = "appointment_rescheduled"
+    appointment_confirmed = "appointment_confirmed"
+    confirmation_declined = "confirmation_declined"
     callback_requested = "callback_requested"
     no_action_taken = "no_action_taken"
 
@@ -96,6 +100,8 @@ class CallOutcome(str, Enum):
 class CallPurpose(str, Enum):
     admin_scheduled = "admin_scheduled"
     person_requested_callback = "person_requested_callback"
+    appointment_reminder_day_before = "appointment_reminder_day_before"
+    appointment_reminder_morning = "appointment_reminder_morning"
 
 
 class RequestedBy(str, Enum):

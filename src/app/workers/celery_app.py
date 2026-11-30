@@ -25,6 +25,8 @@ celery_app = Celery(
         "app.workers.tasks.google_calendar_reconciliation_task",
         "app.workers.tasks.whatsapp_push_task",
         "app.workers.tasks.whatsapp_reconciliation_task",
+        "app.workers.tasks.reminder_planner_task",
+        "app.workers.tasks.reminder_dispatch_task",
     ],
 )
 

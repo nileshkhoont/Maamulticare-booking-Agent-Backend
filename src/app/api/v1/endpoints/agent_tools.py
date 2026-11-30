@@ -11,18 +11,23 @@ architecture, not an invented feature.
 """
 
 from datetime import UTC, date, datetime, timedelta
-from typing import Annotated
+from typing import Annotated, Literal
 
 from beanie import PydanticObjectId
+from beanie.operators import Set
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel, BeforeValidator
 
-from app.core.constants import AppointmentStatus, BookingSource
+from app.core.constants import AppointmentStatus, BookingSource, CallPurpose
 from app.core.exceptions import AppError, AppointmentNotActiveError
 from app.core.logging import get_logger
 from app.core.tool_auth import require_tool_secret
 from app.models.appointment import Appointment
 from app.models.person import Person
+from app.repositories.appointment_repository import (
+    ACTIVE_STATUSES,
+    appointment_repository,
+)
 from app.repositories.call_schedule_repository import call_schedule_repository
 from app.repositories.person_repository import person_repository
 from app.schemas.call import ToolResponse
@@ -292,6 +297,12 @@ async def identify_person(payload: IdentifyPersonRequest) -> ToolResponse:
     # 3C Turn 2). For anything involving more than one appointment, use upcoming_appointments.
     most_recently_booked = max(upcoming, key=lambda a: a.created_at) if upcoming else None
 
+    last_expired = (
+        None
+        if upcoming
+        else await appointment_repository.get_active_for_person(str(person.id))
+    )
+
     return ToolResponse(
         success=True,
         data={
@@ -306,6 +317,11 @@ async def identify_person(payload: IdentifyPersonRequest) -> ToolResponse:
             "appointment_datetime_ist": (
                 format_ist_human(most_recently_booked.appointment_datetime)
                 if most_recently_booked
+                else None
+            ),
+            "last_past_appointment_datetime_ist": (
+                format_ist_human(last_expired.appointment_datetime)
+                if last_expired
                 else None
             ),
             # Every upcoming appointment, soonest first, with its real appointment_id — use this
@@ -468,6 +484,7 @@ async def reschedule_appointment(payload: RescheduleAppointmentRequest) -> ToolR
     )
     if early_response is not None:
         return early_response
+    assert appointment_id is not None
 
     try:
         appointment = await appointment_service.reschedule_existing(
@@ -517,6 +534,7 @@ async def cancel_appointment(payload: CancelAppointmentRequest) -> ToolResponse:
     )
     if early_response is not None:
         return early_response
+    assert appointment_id is not None
 
     try:
         appointment = await appointment_service.cancel(appointment_id, reason=payload.reason)
@@ -622,5 +640,123 @@ async def log_callback_request(payload: LogCallbackRequest) -> ToolResponse:
             "call_schedule_id": str(schedule.id),
             "scheduled_at": schedule.scheduled_at.isoformat(),
             "scheduled_at_ist": format_ist_human(schedule.scheduled_at),
+        },
+    )
+
+
+class RecordConfirmationRequest(BaseModel):
+    phone_number: RequiredToolStr
+    edesy_call_id: OptionalToolStr = None
+    response: Literal["confirmed", "wants_reschedule", "wants_cancel", "unsure"]
+
+
+@router.post("/record-confirmation", response_model=ToolResponse)
+async def record_confirmation(payload: RecordConfirmationRequest) -> ToolResponse:
+    if not payload.edesy_call_id:
+        return ToolResponse(
+            success=False,
+            message="edesy_call_id is required to authoritatively identify the reminder call schedule",
+        )
+
+    schedule = await call_schedule_repository.get_by_edesy_call_id(payload.edesy_call_id)
+    if (
+        schedule is None
+        or schedule.call_purpose
+        not in (
+            CallPurpose.appointment_reminder_day_before,
+            CallPurpose.appointment_reminder_morning,
+        )
+    ):
+        return ToolResponse(
+            success=False,
+            message="No reminder call schedule found for this call ID",
+        )
+
+    if not schedule.appointment_id:
+        return ToolResponse(
+            success=False,
+            message="Reminder call schedule is not linked to an appointment",
+        )
+
+    apt = await Appointment.get(schedule.appointment_id)
+    if apt is None or apt.is_deleted or apt.status not in ACTIVE_STATUSES:
+        return ToolResponse(
+            success=False,
+            message="The appointment for this reminder is no longer active",
+        )
+
+    now = datetime.now(UTC)
+    response_val = payload.response
+
+    if schedule.call_purpose == CallPurpose.appointment_reminder_day_before:
+        updates: dict = {
+            Appointment.day_before_response: response_val,
+            Appointment.day_before_responded_at: now,
+        }
+        if response_val in ("wants_reschedule", "wants_cancel", "unsure"):
+            updates[Appointment.needs_followup] = True
+        await apt.update(Set(updates))
+    elif schedule.call_purpose == CallPurpose.appointment_reminder_morning:
+        if response_val == "confirmed":
+            if apt.status in (AppointmentStatus.booked, AppointmentStatus.rescheduled):
+                await Appointment.find_one(
+                    Appointment.id == apt.id,
+                    {"status": {"$in": [AppointmentStatus.booked.value, AppointmentStatus.rescheduled.value]}},
+                ).update(
+                    Set(
+                        {
+                            Appointment.status: AppointmentStatus.confirmed,
+                            Appointment.confirmed_at: now,
+                            Appointment.confirmed_by_call_id: payload.edesy_call_id,
+                            Appointment.morning_response: response_val,
+                            Appointment.morning_responded_at: now,
+                        }
+                    )
+                )
+            else:
+                await apt.update(
+                    Set(
+                        {
+                            Appointment.morning_response: response_val,
+                            Appointment.morning_responded_at: now,
+                        }
+                    )
+                )
+        else:
+            await apt.update(
+                Set(
+                    {
+                        Appointment.morning_response: response_val,
+                        Appointment.morning_responded_at: now,
+                        Appointment.needs_followup: True,
+                    }
+                )
+            )
+
+    # After recording, cancel any still-pending reminder schedules of the same purpose for that appointment
+    await call_schedule_repository.cancel_pending_reminders_for_appointment(
+        str(apt.id), schedule.call_purpose
+    )
+
+    updated_apt = await Appointment.get(apt.id)
+    assert updated_apt is not None
+
+    logger.info(
+        "reminder_confirmation_recorded",
+        appointment_id=str(updated_apt.id),
+        edesy_call_id=payload.edesy_call_id,
+        purpose=schedule.call_purpose,
+        response=response_val,
+        new_status=updated_apt.status.value,
+        needs_followup=updated_apt.needs_followup,
+    )
+
+    return ToolResponse(
+        success=True,
+        data={
+            "appointment_id": str(updated_apt.id),
+            "status": updated_apt.status.value,
+            "response_recorded": response_val,
+            "appointment_datetime_ist": format_ist_human(updated_apt.appointment_datetime),
         },
     )

@@ -16,7 +16,7 @@ APPOINTMENTS_VALIDATOR = {
         "properties": {
             "person_id": {"bsonType": "string"},
             "appointment_datetime": {"bsonType": "date"},
-            "status": {"enum": ["booked", "rescheduled", "cancelled", "completed", "no_show"]},
+            "status": {"enum": ["booked", "rescheduled", "confirmed", "cancelled", "completed", "no_show"]},
             "booking_source": {"enum": ["inbound_call", "admin_scheduled_call"]},
         },
     }
@@ -29,7 +29,14 @@ CALL_SCHEDULES_VALIDATOR = {
         "properties": {
             "person_id": {"bsonType": "string"},
             "scheduled_at": {"bsonType": "date"},
-            "call_purpose": {"enum": ["admin_scheduled", "person_requested_callback"]},
+            "call_purpose": {
+                "enum": [
+                    "admin_scheduled",
+                    "person_requested_callback",
+                    "appointment_reminder_day_before",
+                    "appointment_reminder_morning",
+                ]
+            },
             "requested_by": {"enum": ["admin", "system", "person"]},
             "status": {"enum": ["pending", "in_progress", "completed", "missed", "cancelled"]},
         },
@@ -42,13 +49,15 @@ CALLS_VALIDATOR = {
         "required": ["person_id", "call_type", "direction", "call_status", "created_at"],
         "properties": {
             "person_id": {"bsonType": "string"},
-            "call_type": {"enum": ["inbound", "outbound_admin_scheduled"]},
+            "call_type": {"enum": ["inbound", "outbound_admin_scheduled", "outbound_reminder"]},
             "direction": {"enum": ["inbound", "outbound"]},
             "call_status": {"enum": ["answered", "missed", "failed", "busy", "no_answer"]},
             "outcome": {
                 "enum": [
                     "appointment_booked",
                     "appointment_rescheduled",
+                    "appointment_confirmed",
+                    "confirmation_declined",
                     "callback_requested",
                     "no_action_taken",
                     None,

@@ -9,6 +9,7 @@ from app.db.base import TimestampedDocument
 class CallSchedule(TimestampedDocument):
     person_id: str  # ref persons._id
     appointment_id: str | None = None  # ref appointments._id
+    appointment_datetime: datetime | None = None  # denormalized copy for queue ordering
     scheduled_at: datetime
     call_purpose: CallPurpose
     requested_by: RequestedBy
@@ -18,6 +19,7 @@ class CallSchedule(TimestampedDocument):
     # the AI agent — unlike admin_instructions above, which is fed into the call context.
     notes: str | None = None
     status: CallScheduleStatus = CallScheduleStatus.pending
+    attempt_number: int = 1
     created_by: str | None = None  # ref admins._id, null if system/agent-generated
     edesy_call_id: str | None = None  # set once outbound_call_task places the call with Edesy
     # When outbound_call_task claimed this row (pending -> in_progress). The stuck-schedule sweep
@@ -33,4 +35,21 @@ class CallSchedule(TimestampedDocument):
             pymongo.IndexModel([("status", pymongo.ASCENDING), ("scheduled_at", pymongo.ASCENDING)]),
             pymongo.IndexModel([("person_id", pymongo.ASCENDING)]),
             pymongo.IndexModel([("source_call_id", pymongo.ASCENDING)], sparse=True),
+            # Unique partial index for reminder schedules to prevent duplicate attempts
+            pymongo.IndexModel(
+                [
+                    ("appointment_id", pymongo.ASCENDING),
+                    ("call_purpose", pymongo.ASCENDING),
+                    ("attempt_number", pymongo.ASCENDING),
+                ],
+                unique=True,
+                partialFilterExpression={
+                    "call_purpose": {
+                        "$in": [
+                            "appointment_reminder_day_before",
+                            "appointment_reminder_morning",
+                        ]
+                    }
+                },
+            ),
         ]
