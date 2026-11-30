@@ -60,6 +60,15 @@ class Appointment(TimestampedDocument):
     # claim, so a cancel that re-queues the row mid-send is never overwritten.
     whatsapp_send_started_at: datetime | None = None
 
+    # --- Reminder & Confirmation tracking
+    day_before_response: str | None = None
+    day_before_responded_at: datetime | None = None
+    morning_response: str | None = None
+    morning_responded_at: datetime | None = None
+    confirmed_at: datetime | None = None
+    confirmed_by_call_id: str | None = None
+    needs_followup: bool = False
+
     class Settings(TimestampedDocument.Settings):
         name = "appointments"
         indexes = [
@@ -67,12 +76,12 @@ class Appointment(TimestampedDocument):
                 [("person_id", pymongo.ASCENDING), ("appointment_datetime", pymongo.DESCENDING)]
             ),
             pymongo.IndexModel([("status", pymongo.ASCENDING)]),
-            # DB-level double-booking guard: only one active (booked/rescheduled) appointment per slot.
+            # DB-level double-booking guard: only one active (booked/rescheduled/confirmed) appointment per slot.
             # Booking is confirmed NOT doctor-wise, so this is a single business-wide slot lock.
             pymongo.IndexModel(
                 [("appointment_datetime", pymongo.ASCENDING)],
                 unique=True,
-                partialFilterExpression={"status": {"$in": ["booked", "rescheduled"]}},
+                partialFilterExpression={"status": {"$in": ["booked", "rescheduled", "confirmed"]}},
             ),
             # Speeds up google_calendar_push_task's sweep query for pending/failed rows.
             pymongo.IndexModel([("google_calendar_sync_status", pymongo.ASCENDING)], sparse=True),

@@ -15,6 +15,7 @@ os.environ.setdefault("META_WHATSAPP_WEBHOOK_VERIFY_TOKEN", "test-whatsapp-verif
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
 
+from app.core.config import settings
 from app.core.security import hash_password
 from app.db.mongodb import close_db, connect_db, get_database
 from app.models.admin import Admin
@@ -23,6 +24,8 @@ from app.models.business_config import BusinessConfig, WorkingHours
 
 @pytest_asyncio.fixture(autouse=True)
 async def _db():
+    if "host.docker.internal" in settings.mongodb_uri:
+        settings.mongodb_uri = "mongodb://127.0.0.1:27018"
     await connect_db()
     db = get_database()
     yield

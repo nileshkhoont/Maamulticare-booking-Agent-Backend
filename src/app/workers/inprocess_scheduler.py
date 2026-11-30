@@ -15,6 +15,8 @@ from app.workers.tasks.google_calendar_reconciliation_task import reconcile_goog
 from app.workers.tasks.missed_call_retry_task import sweep_stuck_schedules_once
 from app.workers.tasks.outbound_call_task import dispatch_due_calls_once
 from app.workers.tasks.recording_backfill_task import backfill_missing_recordings_once
+from app.workers.tasks.reminder_dispatch_task import dispatch_reminder_calls_once
+from app.workers.tasks.reminder_planner_task import plan_reminders_once
 from app.workers.tasks.whatsapp_push_task import push_pending_whatsapp_notifications_once
 from app.workers.tasks.whatsapp_reconciliation_task import reconcile_whatsapp_notifications_once
 
@@ -27,6 +29,8 @@ _google_calendar_push_task: asyncio.Task | None = None
 _google_calendar_reconciliation_task: asyncio.Task | None = None
 _whatsapp_push_task: asyncio.Task | None = None
 _whatsapp_reconciliation_task: asyncio.Task | None = None
+_reminder_planner_task: asyncio.Task | None = None
+_reminder_dispatch_task: asyncio.Task | None = None
 
 SWEEP_INTERVAL_SECONDS = 600  # matches workers/scheduler.py's Celery Beat schedule
 RECORDING_BACKFILL_INTERVAL_SECONDS = 300  # matches workers/scheduler.py's Celery Beat schedule
@@ -111,10 +115,33 @@ async def _whatsapp_reconciliation_loop() -> None:
             logger.exception("inprocess_scheduler_whatsapp_reconciliation_error")
 
 
+async def _reminder_planner_loop() -> None:
+    while True:
+        try:
+            planned = await plan_reminders_once()
+            if planned:
+                logger.info("inprocess_scheduler_reminders_planned", count=planned)
+        except Exception:
+            logger.exception("inprocess_scheduler_reminder_planner_error")
+        await asyncio.sleep(settings.reminder_planner_interval_seconds)
+
+
+async def _reminder_dispatch_loop() -> None:
+    while True:
+        try:
+            dispatched = await dispatch_reminder_calls_once()
+            if dispatched:
+                logger.info("inprocess_scheduler_reminders_dispatched", count=dispatched)
+        except Exception:
+            logger.exception("inprocess_scheduler_reminder_dispatch_error")
+        await asyncio.sleep(settings.reminder_dispatch_interval_seconds)
+
+
 def start() -> None:
     global _dispatch_task, _sweep_task, _recording_task
     global _google_calendar_push_task, _google_calendar_reconciliation_task
     global _whatsapp_push_task, _whatsapp_reconciliation_task
+    global _reminder_planner_task, _reminder_dispatch_task
     if _dispatch_task is None:
         _dispatch_task = asyncio.create_task(_dispatch_loop())
     if _sweep_task is None:
@@ -129,6 +156,10 @@ def start() -> None:
         _whatsapp_push_task = asyncio.create_task(_whatsapp_push_loop())
     if _whatsapp_reconciliation_task is None:
         _whatsapp_reconciliation_task = asyncio.create_task(_whatsapp_reconciliation_loop())
+    if _reminder_planner_task is None:
+        _reminder_planner_task = asyncio.create_task(_reminder_planner_loop())
+    if _reminder_dispatch_task is None:
+        _reminder_dispatch_task = asyncio.create_task(_reminder_dispatch_loop())
     logger.warning(
         "inprocess_scheduler_started",
         note="Dev fallback active — set up Celery+Redis (see backend/README.md) for production.",
@@ -140,6 +171,7 @@ def stop() -> None:
     global _dispatch_task, _sweep_task, _recording_task
     global _google_calendar_push_task, _google_calendar_reconciliation_task
     global _whatsapp_push_task, _whatsapp_reconciliation_task
+    global _reminder_planner_task, _reminder_dispatch_task
     for task in (
         _dispatch_task,
         _sweep_task,
@@ -148,6 +180,8 @@ def stop() -> None:
         _google_calendar_reconciliation_task,
         _whatsapp_push_task,
         _whatsapp_reconciliation_task,
+        _reminder_planner_task,
+        _reminder_dispatch_task,
     ):
         if task:
             task.cancel()
@@ -158,3 +192,5 @@ def stop() -> None:
     _google_calendar_reconciliation_task = None
     _whatsapp_push_task = None
     _whatsapp_reconciliation_task = None
+    _reminder_planner_task = None
+    _reminder_dispatch_task = None

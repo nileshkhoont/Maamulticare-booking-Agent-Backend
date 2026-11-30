@@ -42,6 +42,9 @@ class Settings(BaseSettings):
     edesy_api_key: str | None = None
     edesy_webhook_secret: str | None = None
     edesy_agent_id: str | None = None
+    edesy_reminder_agent_id: str | None = None
+    edesy_day_before_agent_id: str | None = None
+    edesy_morning_agent_id: str | None = None
     # Caller ID (E.164, e.g. "+919876543210") for every outbound call — sent as Edesy's own
     # `fromNumber` field on POST /api/v1/calls. Optional: when unset, outbound_call_task.py omits
     # it and Edesy falls back to its own account-level default number, so a missing value never
@@ -64,6 +67,22 @@ class Settings(BaseSettings):
 
     # call_schedules queue worker
     outbound_call_poll_interval_seconds: int = 30
+
+    # Appointment confirmation & reminder calls
+    reminders_enabled: bool = False
+    reminder_batch_size: int = 3
+    reminder_batch_gap_minutes: int = 5
+    reminder_max_concurrent_calls: int = 3
+    reminder_call_max_duration_minutes: int = 10
+    reminder_day_before_start: str = "20:00"
+    reminder_day_before_end: str = "21:00"
+    reminder_morning_start: str = "09:00"
+    reminder_morning_end: str = "13:00"
+    reminder_morning_cutoff_minutes: int = 20
+    reminder_retry_gap_minutes: int = 30
+    reminder_max_attempts: int = 2
+    reminder_planner_interval_seconds: float = 60.0
+    reminder_dispatch_interval_seconds: float = 30.0
 
     # Dev-only fallback: runs the same outbound-dispatch/stuck-sweep logic on a timer inside the
     # API process itself, instead of via Celery+Redis. OFF by default — Celery+Redis (workers/) is

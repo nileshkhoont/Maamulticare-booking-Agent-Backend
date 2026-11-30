@@ -27,33 +27,106 @@ class CallScheduleRepository:
             CallSchedule.edesy_call_id == edesy_call_id, CallSchedule.is_deleted == False  # noqa: E712
         )
 
-    async def list_due(self, as_of: datetime, limit: int = 50) -> list[CallSchedule]:
+    async def list_due(
+        self,
+        as_of: datetime,
+        limit: int = 50,
+        exclude_purposes: list[CallPurpose] | None = None,
+    ) -> list[CallSchedule]:
         """The outbound queue worker's core read: all pending entries due now — backed by the
         {status, scheduled_at} compound index (schema doc §6).
         """
+        query: dict = {
+            "status": CallScheduleStatus.pending,
+            "scheduled_at": {"$lte": as_of},
+            "is_deleted": False,
+        }
+        if exclude_purposes:
+            query["call_purpose"] = {"$nin": [p.value for p in exclude_purposes]}
+
         return (
-            await CallSchedule.find(
-                CallSchedule.status == CallScheduleStatus.pending,
-                CallSchedule.scheduled_at <= as_of,
-                CallSchedule.is_deleted == False,  # noqa: E712
-            )
+            await CallSchedule.find(query)
             .sort(+CallSchedule.scheduled_at)
             .limit(limit)
             .to_list()
         )
 
-    async def claim_for_dispatch(self, schedule_id: PydanticObjectId) -> CallSchedule | None:
+    async def list_due_reminders(self, as_of: datetime, limit: int = 50) -> list[CallSchedule]:
+        """Pending reminder schedules due as_of, sorted by attempt_number ASC, then appointment_datetime ASC."""
+        query: dict = {
+            "status": CallScheduleStatus.pending,
+            "scheduled_at": {"$lte": as_of},
+            "is_deleted": False,
+            "call_purpose": {
+                "$in": [
+                    CallPurpose.appointment_reminder_day_before.value,
+                    CallPurpose.appointment_reminder_morning.value,
+                ]
+            },
+        }
+        return (
+            await CallSchedule.find(query)
+            .sort([("attempt_number", 1), ("appointment_datetime", 1)])
+            .limit(limit)
+            .to_list()
+        )
+
+    async def count_dispatched_in_range(
+        self, start_time: datetime, end_time: datetime, purposes: list[CallPurpose]
+    ) -> int:
+        return await CallSchedule.find(
+            {"call_purpose": {"$in": [p.value for p in purposes]}},
+            {"dispatched_at": {"$gte": start_time, "$lt": end_time}},
+            CallSchedule.is_deleted == False,  # noqa: E712
+        ).count()
+
+    async def count_active_in_progress(
+        self, since: datetime, purposes: list[CallPurpose]
+    ) -> int:
+        return await CallSchedule.find(
+            CallSchedule.status == CallScheduleStatus.in_progress,
+            {"call_purpose": {"$in": [p.value for p in purposes]}},
+            {"dispatched_at": {"$gte": since}},
+            CallSchedule.is_deleted == False,  # noqa: E712
+        ).count()
+
+    async def cancel_pending_reminders_for_appointment(
+        self, appointment_id: str, purpose: CallPurpose | None = None
+    ) -> int:
+        query: dict = {
+            "appointment_id": appointment_id,
+            "status": CallScheduleStatus.pending,
+            "is_deleted": False,
+        }
+        if purpose:
+            query["call_purpose"] = purpose.value
+        else:
+            query["call_purpose"] = {
+                "$in": [
+                    CallPurpose.appointment_reminder_day_before.value,
+                    CallPurpose.appointment_reminder_morning.value,
+                ]
+            }
+        result = await CallSchedule.find(query).update(
+            Set({CallSchedule.status: CallScheduleStatus.cancelled})
+        )
+        return result.modified_count
+
+    async def claim_for_dispatch(
+        self, schedule_id: PydanticObjectId, dispatched_at: datetime | None = None
+    ) -> CallSchedule | None:
         """Atomically flips ONE schedule pending -> in_progress and stamps dispatched_at, returning
         the claimed row — or None if it's no longer pending (another worker/tick already claimed
         it, or an admin cancelled it in the meantime). A single find_one_and_update, so two
         overlapping dispatch ticks can never both claim — and both place — the same call.
         """
+        stamp = dispatched_at or datetime.now(UTC)
         return await CallSchedule.find_one(
             CallSchedule.id == schedule_id,
             CallSchedule.status == CallScheduleStatus.pending,
             CallSchedule.is_deleted == False,  # noqa: E712
         ).update(
-            Set({CallSchedule.status: CallScheduleStatus.in_progress, CallSchedule.dispatched_at: datetime.now(UTC)}),
+            Set({CallSchedule.status: CallScheduleStatus.in_progress, CallSchedule.dispatched_at: stamp}),
             response_type=UpdateResponse.NEW_DOCUMENT,
         )
 

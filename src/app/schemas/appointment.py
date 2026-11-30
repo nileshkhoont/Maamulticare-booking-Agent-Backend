@@ -36,6 +36,13 @@ class AppointmentOut(BaseModel):
     original_appointment_id: str | None = None
     notes: str | None = None
     created_by_call_id: str | None = None
+    day_before_response: str | None = None
+    day_before_responded_at: datetime | None = None
+    morning_response: str | None = None
+    morning_responded_at: datetime | None = None
+    confirmed_at: datetime | None = None
+    confirmed_by_call_id: str | None = None
+    needs_followup: bool = False
     created_at: datetime
     updated_at: datetime
 

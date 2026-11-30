@@ -6,7 +6,11 @@ from app.core.constants import AppointmentStatus, GoogleCalendarSyncStatus, What
 from app.models.appointment import Appointment
 from app.schemas.common import PageParams
 
-ACTIVE_STATUSES = [AppointmentStatus.booked, AppointmentStatus.rescheduled]
+ACTIVE_STATUSES = [
+    AppointmentStatus.booked,
+    AppointmentStatus.rescheduled,
+    AppointmentStatus.confirmed,
+]
 
 
 class AppointmentRepository:

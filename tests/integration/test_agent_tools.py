@@ -8,6 +8,7 @@ from app.models.appointment import Appointment
 from app.models.business_config import BusinessConfig
 from app.models.call_schedule import CallSchedule
 from app.models.person import Person
+from app.utils.datetime_utils import format_ist_human
 
 TOOL_HEADERS = {"X-Tool-Secret": settings.agent_tool_secret}
 
@@ -348,6 +349,70 @@ async def test_identify_person_ignores_expired_appointment_for_has_active_appoin
     assert data["has_active_appointment"] is False
     assert data["appointment_id"] is None
     assert data["upcoming_appointments"] == []
+
+
+@pytest.mark.asyncio
+async def test_identify_person_reports_last_past_appointment_datetime_ist(
+    client: AsyncClient, business_config: BusinessConfig
+):
+    """When a caller has no upcoming appointments, last_past_appointment_datetime_ist
+    reports their most recent past appointment in human-readable IST. When there is
+    an upcoming appointment or no appointments at all, it is None.
+    """
+    # 1. Caller whose only appointment is in the past
+    person_past = Person(phone_number="+15559990021", full_name="Past Only Caller")
+    await person_past.insert()
+    past_time = datetime.now(UTC) - timedelta(days=5)
+    past_appointment = Appointment(
+        person_id=str(person_past.id),
+        appointment_datetime=past_time,
+        status="booked",
+        booking_source="inbound_call",
+    )
+    await past_appointment.insert()
+
+    resp_past = await client.post(
+        "/api/v1/agent-tools/identify-person",
+        json={"phone_number": "+15559990021"},
+        headers=TOOL_HEADERS,
+    )
+    data_past = resp_past.json()["data"]
+    assert data_past["has_active_appointment"] is False
+    assert data_past["upcoming_appointments"] == []
+    assert data_past["last_past_appointment_datetime_ist"] == format_ist_human(past_time)
+
+    # 2. Caller with no appointments at all
+    resp_none = await client.post(
+        "/api/v1/agent-tools/identify-person",
+        json={"phone_number": "+15559990022"},
+        headers=TOOL_HEADERS,
+    )
+    data_none = resp_none.json()["data"]
+    assert data_none["has_active_appointment"] is False
+    assert data_none["upcoming_appointments"] == []
+    assert data_none["last_past_appointment_datetime_ist"] is None
+
+    # 3. Caller with an upcoming appointment
+    person_upcoming = Person(phone_number="+15559990023", full_name="Upcoming Caller")
+    await person_upcoming.insert()
+    upcoming_time = datetime.now(UTC) + timedelta(days=5)
+    upcoming_appointment = Appointment(
+        person_id=str(person_upcoming.id),
+        appointment_datetime=upcoming_time,
+        status="booked",
+        booking_source="inbound_call",
+    )
+    await upcoming_appointment.insert()
+
+    resp_upcoming = await client.post(
+        "/api/v1/agent-tools/identify-person",
+        json={"phone_number": "+15559990023"},
+        headers=TOOL_HEADERS,
+    )
+    data_upcoming = resp_upcoming.json()["data"]
+    assert data_upcoming["has_active_appointment"] is True
+    assert len(data_upcoming["upcoming_appointments"]) == 1
+    assert data_upcoming["last_past_appointment_datetime_ist"] is None
 
 
 @pytest.mark.asyncio

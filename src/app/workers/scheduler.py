@@ -35,4 +35,12 @@ celery_app.conf.beat_schedule = {
         "task": "app.workers.tasks.whatsapp_reconciliation_task.reconcile_whatsapp_notifications",
         "schedule": 600.0,  # every 10 minutes — mirrors Google Calendar's reconciliation cadence
     },
+    "plan-reminders": {
+        "task": "app.workers.tasks.reminder_planner_task.plan_reminders",
+        "schedule": settings.reminder_planner_interval_seconds,
+    },
+    "dispatch-reminder-calls": {
+        "task": "app.workers.tasks.reminder_dispatch_task.dispatch_reminder_calls",
+        "schedule": settings.reminder_dispatch_interval_seconds,
+    },
 }

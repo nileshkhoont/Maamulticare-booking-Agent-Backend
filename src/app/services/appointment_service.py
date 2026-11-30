@@ -93,6 +93,7 @@ class AppointmentService:
         if existing is None or existing.status not in (
             AppointmentStatus.booked,
             AppointmentStatus.rescheduled,
+            AppointmentStatus.confirmed,
         ):
             raise NotFoundError("No active appointment found to reschedule")
 
