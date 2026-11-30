@@ -215,6 +215,8 @@ async def dispatch_reminder_calls_once() -> int:
             person=person,
             reminder_type=reminder_type,
             appointment_datetime=schedule.appointment_datetime or apt.appointment_datetime,
+            appointment_id=str(apt.id),
+            appointment_datetime_utc=apt.appointment_datetime,
         )
         context = {
             "call_schedule_id": str(schedule.id),

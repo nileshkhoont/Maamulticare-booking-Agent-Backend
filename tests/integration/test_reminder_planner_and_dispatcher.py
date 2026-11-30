@@ -489,6 +489,11 @@ async def test_dispatcher_uses_dedicated_agent_ids(monkeypatch):
         assert mock_place_call.call_count == 1
         # Confirms day-before agent ID is used, not fallback or booking agent ID
         assert mock_place_call.call_args.kwargs["agent_id"] == "day-agent-custom"
+        # The agent receives the exact appointment_id + appointment_datetime it must pass to
+        # reschedule_appointment / cancel_appointment, without needing identify_person.
+        sent_vars = mock_place_call.call_args.kwargs["variables"]
+        assert sent_vars["appointment_id"] == str(apt_tomorrow.id)
+        assert sent_vars["appointment_datetime"] == apt_tomorrow.appointment_datetime.isoformat()
 
     # Now test morning dispatch (within morning window 09:30)
     fake_morning_ist = _ist_dt(today_ist, "09:30")
