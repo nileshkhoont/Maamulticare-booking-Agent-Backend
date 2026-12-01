@@ -5,6 +5,7 @@ from app.models.business_config import BusinessConfig
 from app.models.call import Call
 from app.models.call_schedule import CallSchedule
 from app.models.person import Person
+from app.models.web_enquiry import WebEnquiry
 
 DOCUMENT_MODELS = [
     Admin,
@@ -14,6 +15,7 @@ DOCUMENT_MODELS = [
     CallSchedule,
     Call,
     AuditLog,
+    WebEnquiry,
 ]
 
 __all__ = [
@@ -24,5 +26,6 @@ __all__ = [
     "CallSchedule",
     "Call",
     "AuditLog",
+    "WebEnquiry",
     "DOCUMENT_MODELS",
 ]

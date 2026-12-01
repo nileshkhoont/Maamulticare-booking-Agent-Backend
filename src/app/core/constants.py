@@ -19,6 +19,8 @@ class AppointmentStatus(str, Enum):
 class BookingSource(str, Enum):
     inbound_call = "inbound_call"
     admin_scheduled_call = "admin_scheduled_call"
+    # Booked by the agent during the automatic call placed after a website form submission.
+    web_enquiry_call = "web_enquiry_call"
 
 
 class GoogleCalendarSyncStatus(str, Enum):
@@ -73,6 +75,7 @@ class CallType(str, Enum):
     inbound = "inbound"
     outbound_admin_scheduled = "outbound_admin_scheduled"
     outbound_reminder = "outbound_reminder"
+    outbound_web_enquiry = "outbound_web_enquiry"
 
 
 class Direction(str, Enum):
@@ -102,6 +105,26 @@ class CallPurpose(str, Enum):
     person_requested_callback = "person_requested_callback"
     appointment_reminder_day_before = "appointment_reminder_day_before"
     appointment_reminder_morning = "appointment_reminder_morning"
+    # Automatic call placed a few minutes after a website form submission (see
+    # services/web_enquiry_service.py). Dispatched by the regular outbound queue with the main agent.
+    web_enquiry = "web_enquiry"
+
+
+class WebEnquiryFormType(str, Enum):
+    """The four forms on the public website (drplasma.in)."""
+
+    contact = "contact"
+    international_enquiry = "international_enquiry"
+    teleconsult_booking = "teleconsult_booking"
+    report_upload = "report_upload"
+
+
+class WebEnquiryCallDecision(str, Enum):
+    """What happened about the automatic AI call when the enquiry was saved."""
+
+    scheduled = "scheduled"  # a new web_enquiry call was queued
+    existing_pending_call = "existing_pending_call"  # a web call for this number was already queued
+    international_number = "international_number"  # not a +91 number: never auto-called
 
 
 class RequestedBy(str, Enum):
