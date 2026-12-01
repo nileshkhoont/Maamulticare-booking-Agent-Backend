@@ -64,6 +64,11 @@ services:
       REDIS_URL: redis://redis:6379/0
       CELERY_BROKER_URL: redis://redis:6379/0
       CELERY_RESULT_BACKEND: redis://redis:6379/1
+    # Report files patients attach to website forms (WEB_ENQUIRY_FILES_DIR, relative to /app).
+    # A named volume so they survive image rebuilds; never published or served by Nginx — only
+    # the admin-only download endpoint reads them.
+    volumes:
+      - web_enquiry_files:/app/storage/web-enquiry-files
     depends_on:
       - redis
       - mongo
@@ -115,3 +120,4 @@ services:
 
 volumes:
   mongo_data:
+  web_enquiry_files:

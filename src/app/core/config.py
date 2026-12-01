@@ -60,6 +60,31 @@ class Settings(BaseSettings):
     # Shared secret Edesy's agent_tools calls must present (not an admin JWT)
     agent_tool_secret: str
 
+    # Public website (drplasma.in) -> backend form submissions. The website's SERVER (never the
+    # visitor's browser) signs each request with HMAC-SHA256 over "<timestamp>.<raw body>" using this
+    # secret (see core/web_enquiry_auth.py). Unset = the endpoint is disabled (503). The optional
+    # "previous" secret is also accepted, so the secret can be rotated without downtime.
+    web_enquiry_signing_secret: str | None = None
+    web_enquiry_signing_secret_previous: str | None = None
+    # Requests whose timestamp is further than this from our clock are rejected (replay protection).
+    web_enquiry_max_clock_skew_seconds: int = 300
+    # The automatic AI call is placed this many minutes after the form is submitted.
+    web_enquiry_call_delay_minutes: int = 5
+    # Abuse limits, counted from saved enquiries (no Redis needed).
+    web_enquiry_max_per_phone_per_day: int = 3
+    web_enquiry_max_per_ip_per_hour: int = 10
+    # Report files patients attach to a website form. Stored on disk in this PRIVATE folder (never
+    # served by any web server — only admins can download them, through the API). In Docker this is
+    # a named volume so files survive rebuilds (see docker-compose.yml).
+    web_enquiry_files_dir: str = "storage/web-enquiry-files"
+    web_enquiry_max_file_bytes: int = 25 * 1024 * 1024
+    web_enquiry_max_files: int = 5
+    # How long the one-time upload pass returned with a saved enquiry stays valid.
+    web_enquiry_upload_ticket_minutes: int = 30
+    # Website origins whose visitors' browsers may upload files directly to the API (JSON list),
+    # e.g. ["https://drplasma.in","https://www.drplasma.in"]. Only the upload endpoint uses this.
+    web_enquiry_upload_origins: list[str] = []
+
     # Celery / Redis
     redis_url: str = "redis://127.0.0.1:6379/0"
     celery_broker_url: str = "redis://127.0.0.1:6379/0"

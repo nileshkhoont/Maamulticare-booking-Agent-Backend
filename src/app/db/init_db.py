@@ -17,7 +17,7 @@ APPOINTMENTS_VALIDATOR = {
             "person_id": {"bsonType": "string"},
             "appointment_datetime": {"bsonType": "date"},
             "status": {"enum": ["booked", "rescheduled", "confirmed", "cancelled", "completed", "no_show"]},
-            "booking_source": {"enum": ["inbound_call", "admin_scheduled_call"]},
+            "booking_source": {"enum": ["inbound_call", "admin_scheduled_call", "web_enquiry_call"]},
         },
     }
 }
@@ -35,6 +35,7 @@ CALL_SCHEDULES_VALIDATOR = {
                     "person_requested_callback",
                     "appointment_reminder_day_before",
                     "appointment_reminder_morning",
+                    "web_enquiry",
                 ]
             },
             "requested_by": {"enum": ["admin", "system", "person"]},
@@ -49,7 +50,9 @@ CALLS_VALIDATOR = {
         "required": ["person_id", "call_type", "direction", "call_status", "created_at"],
         "properties": {
             "person_id": {"bsonType": "string"},
-            "call_type": {"enum": ["inbound", "outbound_admin_scheduled", "outbound_reminder"]},
+            "call_type": {
+                "enum": ["inbound", "outbound_admin_scheduled", "outbound_reminder", "outbound_web_enquiry"]
+            },
             "direction": {"enum": ["inbound", "outbound"]},
             "call_status": {"enum": ["answered", "missed", "failed", "busy", "no_answer"]},
             "outcome": {

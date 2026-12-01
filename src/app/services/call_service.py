@@ -127,15 +127,15 @@ class CallService:
             if schedule:
                 person_id = schedule.person_id
                 appointment_id = schedule.appointment_id
-                call_type = (
-                    CallType.outbound_reminder
-                    if schedule.call_purpose
-                    in (
-                        CallPurpose.appointment_reminder_day_before,
-                        CallPurpose.appointment_reminder_morning,
-                    )
-                    else CallType.outbound_admin_scheduled
-                )
+                if schedule.call_purpose in (
+                    CallPurpose.appointment_reminder_day_before,
+                    CallPurpose.appointment_reminder_morning,
+                ):
+                    call_type = CallType.outbound_reminder
+                elif schedule.call_purpose == CallPurpose.web_enquiry:
+                    call_type = CallType.outbound_web_enquiry
+                else:
+                    call_type = CallType.outbound_admin_scheduled
                 direction = Direction.outbound
             else:
                 # Inbound — no pre-existing call_schedules row. Identify (or create a placeholder)

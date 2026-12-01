@@ -16,9 +16,14 @@ from app.core.exceptions import EdesyIntegrationError
 from app.core.logging import get_logger
 from app.db.mongodb import close_db, connect_db
 from app.integrations.edesy.client import edesy_client
-from app.integrations.edesy.prompts import build_call_variables, render_admin_instructions_context
+from app.integrations.edesy.prompts import (
+    build_call_variables,
+    build_web_enquiry_variables,
+    render_admin_instructions_context,
+)
 from app.models.call_schedule import CallSchedule
 from app.models.person import Person
+from app.models.web_enquiry import WebEnquiry
 from app.repositories.appointment_repository import appointment_repository
 from app.repositories.call_schedule_repository import call_schedule_repository
 from app.workers.celery_app import celery_app
@@ -87,6 +92,14 @@ async def dispatch_due_calls_once() -> int:
             else await appointment_repository.get_active_for_person(schedule.person_id)
         )
         variables = build_call_variables(person, upcoming_appointments, last_expired_appointment)
+        if schedule.call_purpose == CallPurpose.web_enquiry:
+            # Latest form linked to this call (several forms can share one pending call).
+            enquiry = (
+                await WebEnquiry.find(WebEnquiry.call_schedule_id == str(schedule.id))
+                .sort(-WebEnquiry.created_at)
+                .first_or_none()
+            )
+            variables.update(build_web_enquiry_variables(enquiry))
 
         try:
             result = await edesy_client.place_call(

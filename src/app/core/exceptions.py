@@ -51,6 +51,11 @@ class OutsideBusinessHoursError(AppError):
     default_message = "Requested time is outside business working hours/days"
 
 
+class RateLimitedError(AppError):
+    status_code = status.HTTP_429_TOO_MANY_REQUESTS
+    default_message = "Too many requests"
+
+
 class InvalidCredentialsError(AppError):
     status_code = status.HTTP_401_UNAUTHORIZED
     default_message = "Invalid email or password"

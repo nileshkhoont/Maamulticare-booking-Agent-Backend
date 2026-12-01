@@ -28,8 +28,11 @@ single source of truth for "which appointments exist" and "which id is which" th
 call, the same way Step 3C's cancellation flow already works.
 """
 
+import re
+
 from app.models.appointment import Appointment
 from app.models.person import Person
+from app.models.web_enquiry import WebEnquiry
 from app.utils.datetime_utils import format_ist_human
 
 
@@ -66,4 +69,48 @@ def build_call_variables(
     }
 
 
-__all__ = ["build_call_variables"]
+_WEB_FORM_LABELS = {
+    "contact": "appointment request",
+    "international_enquiry": "international enquiry",
+    "teleconsult_booking": "teleconsultation request",
+    "report_upload": "report sharing request",
+}
+
+
+def build_web_enquiry_variables(enquiry: WebEnquiry | None) -> dict[str, str]:
+    """Extra variables for the automatic call after a website form (call_purpose web_enquiry), so
+    the agent can open with "you sent an enquiry on our website about ...". Only ever added to
+    web_enquiry calls. Both keys are always present (empty when unknown) so Edesy never falls back
+    to a default value configured in its dashboard.
+
+    web_enquiry_topic is the patient's own words: the topic they picked on the contact form
+    ("General enquiry" is left out — it says nothing), or the main problem on the clinical forms.
+    """
+    if enquiry is None:
+        # Still a website call (only web_enquiry calls get here), just without its form details.
+        return {"web_enquiry_form": "", "web_enquiry_topic": "", "web_enquiry_intro": web_enquiry_intro("")}
+    topic = ""
+    if enquiry.form_type.value == "contact":
+        if enquiry.topic and enquiry.topic.strip().lower() != "general enquiry":
+            topic = enquiry.topic.strip()
+    elif enquiry.form_type.value in ("international_enquiry", "teleconsult_booking"):
+        topic = (enquiry.problem or "").strip()
+    # One line, no quotes or trailing punctuation: it is dropped into the middle of a spoken sentence.
+    topic = re.sub(r"\s+", " ", topic).replace('"', "").strip(" .,;:!?")[:120].strip()
+    return {
+        "web_enquiry_form": _WEB_FORM_LABELS.get(enquiry.form_type.value, ""),
+        "web_enquiry_topic": topic,
+        "web_enquiry_intro": web_enquiry_intro(topic),
+    }
+
+
+def web_enquiry_intro(topic: str) -> str:
+    """The ready-made Gujarati sentence the main agent's Step 0 Turn 1 speaks via {web_enquiry_intro}
+    (Turn 1 is always in Gujarati). Only website calls send it; on every other call the variable is
+    absent and Edesy's empty default leaves Turn 1 exactly as before."""
+    if topic:
+        return f"Tame amaari website par {topic} mate request mokli hati."
+    return "Tame amaari website par request mokli hati."
+
+
+__all__ = ["build_call_variables", "build_web_enquiry_variables", "web_enquiry_intro"]

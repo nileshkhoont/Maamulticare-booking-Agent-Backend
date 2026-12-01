@@ -7,3 +7,6 @@ __pycache__/
 .ruff_cache/
 .mypy_cache/
 *.egg-info/
+
+# Patient report files uploaded from the website (local dev). Never commit.
+storage/

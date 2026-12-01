@@ -425,8 +425,17 @@ async def book_appointment(payload: BookAppointmentRequest) -> ToolResponse:
     # presence is what marks the call as outbound — previously every appointment was hardcoded
     # "inbound_call", even ones the agent booked during an admin-scheduled call.
     booking_source = BookingSource.inbound_call
-    if payload.edesy_call_id and await call_schedule_repository.get_by_edesy_call_id(payload.edesy_call_id):
-        booking_source = BookingSource.admin_scheduled_call
+    source_schedule = (
+        await call_schedule_repository.get_by_edesy_call_id(payload.edesy_call_id)
+        if payload.edesy_call_id
+        else None
+    )
+    if source_schedule:
+        booking_source = (
+            BookingSource.web_enquiry_call
+            if source_schedule.call_purpose == CallPurpose.web_enquiry
+            else BookingSource.admin_scheduled_call
+        )
 
     try:
         appointment = await appointment_service.book_first_time(
