@@ -42,6 +42,9 @@ class Settings(BaseSettings):
     edesy_api_key: str | None = None
     edesy_webhook_secret: str | None = None
     edesy_agent_id: str | None = None
+    # Dedicated Edesy agent for automatic website-enquiry outbound calls (never falls back to
+    # edesy_agent_id — web enquiry calls are skipped when unset).
+    edesy_web_enquiry_agent_id: str | None = None
     edesy_reminder_agent_id: str | None = None
     edesy_day_before_agent_id: str | None = None
     edesy_morning_agent_id: str | None = None

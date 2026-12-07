@@ -307,8 +307,17 @@ async def test_per_ip_hourly_limit_without_storing_the_ip(client: AsyncClient, m
 
 @pytest.mark.asyncio
 async def test_dispatch_sends_web_enquiry_variables(client: AsyncClient, monkeypatch):
-    monkeypatch.setattr(settings, "edesy_agent_id", "agent-test")
-    await _post(client, _body(topic="Knee pain"))
+    monkeypatch.setattr(settings, "edesy_agent_id", "agent-main")
+    monkeypatch.setattr(settings, "edesy_web_enquiry_agent_id", "agent-web-test")
+    await _post(
+        client,
+        _body(
+            topic="Knee pain",
+            centre="ahmedabad",
+            location="Ahmedabad, India",
+            message="Pain since 3 months",
+        ),
+    )
     schedule = await CallSchedule.find_one()
     await schedule.set({CallSchedule.scheduled_at: datetime.now(UTC) - timedelta(seconds=1)})
 
@@ -316,11 +325,94 @@ async def test_dispatch_sends_web_enquiry_variables(client: AsyncClient, monkeyp
     with patch(PLACE_CALL, place_call):
         assert await dispatch_due_calls_once() == 1
 
+    assert place_call.call_args.kwargs["agent_id"] == "agent-web-test"
     variables = place_call.call_args.kwargs["variables"]
     assert variables["web_enquiry_topic"] == "Knee pain"
     assert variables["web_enquiry_form"] == "appointment request"
+    assert variables["web_enquiry_form_type"] == "contact"
     assert variables["web_enquiry_intro"] == "Tame amaari website par Knee pain mate request mokli hati."
+    assert variables["web_enquiry_location"] == "Ahmedabad, India"
+    assert variables["web_enquiry_centre"] == "Ahmedabad — Maa MultiCare Hospital"
+    assert variables["web_enquiry_message"] == "Pain since 3 months"
+    assert variables["web_enquiry_country"] == ""
+    assert variables["web_enquiry_red_flags"] == ""
+    assert variables["web_enquiry_reports_submitted"] == "false"
+    assert variables["has_active_appointment"] == "false"
+    assert variables["upcoming_appointments_count"] == "0"
+    assert variables["upcoming_appointments"] == "[]"
     assert variables["person_name"] == "Asha Patel"
+
+
+@pytest.mark.asyncio
+async def test_web_enquiry_call_skipped_when_web_agent_id_unset(client: AsyncClient, monkeypatch):
+    """Web enquiry calls must NOT fall back to EDESY_AGENT_ID when EDESY_WEB_ENQUIRY_AGENT_ID is unset."""
+    monkeypatch.setattr(settings, "edesy_agent_id", "agent-main")
+    monkeypatch.setattr(settings, "edesy_web_enquiry_agent_id", None)
+    await _post(client, _body(topic="Knee pain"))
+    schedule = await CallSchedule.find_one()
+    await schedule.set({CallSchedule.scheduled_at: datetime.now(UTC) - timedelta(seconds=1)})
+
+    place_call = AsyncMock(return_value=EdesyPlaceCallResponse(call_id="sid-never"))
+    with patch(PLACE_CALL, place_call):
+        assert await dispatch_due_calls_once() == 0
+
+    place_call.assert_not_awaited()
+    assert (await CallSchedule.get(schedule.id)).status == "pending"
+
+
+@pytest.mark.asyncio
+async def test_web_enquiry_variables_use_enquiry_name_and_appointment_context(
+    client: AsyncClient, monkeypatch
+):
+    monkeypatch.setattr(settings, "edesy_web_enquiry_agent_id", "agent-web-test")
+    person = Person(full_name="Old Name", phone_number="+919876543210")
+    await person.insert()
+    upcoming_dt = datetime.now(UTC) + timedelta(days=2)
+    apt = Appointment(
+        person_id=str(person.id),
+        appointment_datetime=upcoming_dt,
+        status="booked",
+        booking_source="inbound_call",
+    )
+    await apt.insert()
+
+    await _post(
+        client,
+        _body(
+            form_type="teleconsult_booking",
+            full_name="New Web Name",
+            patient_type="domestic",
+            problem="Low back pain",
+            duration="6 months",
+            reports_available="yes",
+            preferred_date1=(datetime.now(UTC) + timedelta(days=3)).date().isoformat(),
+            time_window="morning",
+            consent=None,
+            consent_tele=True,
+            consent_data=True,
+        ),
+    )
+    schedule = await CallSchedule.find_one()
+    await schedule.set({CallSchedule.scheduled_at: datetime.now(UTC) - timedelta(seconds=1)})
+
+    place_call = AsyncMock(return_value=EdesyPlaceCallResponse(call_id="sid-web-ctx"))
+    with patch(PLACE_CALL, place_call):
+        assert await dispatch_due_calls_once() == 1
+
+    variables = place_call.call_args.kwargs["variables"]
+    assert variables["person_name"] == "New Web Name"
+    assert variables["has_active_appointment"] == "true"
+    assert variables["appointment_id"] == str(apt.id)
+    assert variables["upcoming_appointments_count"] == "1"
+    upcoming_list = json.loads(variables["upcoming_appointments"])
+    assert upcoming_list[0]["appointment_id"] == str(apt.id)
+    assert variables["web_enquiry_form_type"] == "teleconsult_booking"
+    assert variables["web_enquiry_patient_type"] == "domestic"
+    assert variables["web_enquiry_topic"] == "Low back pain"
+    assert variables["web_enquiry_duration"] == "6 months"
+    assert variables["web_enquiry_reports_available"] == "yes"
+    assert variables["web_enquiry_time_window"] == "morning"
+    assert variables["web_enquiry_country"] == ""
 
 
 @pytest.mark.asyncio
@@ -345,7 +437,7 @@ async def test_non_web_calls_send_no_web_intro(client: AsyncClient, monkeypatch)
 
 @pytest.mark.asyncio
 async def test_general_enquiry_topic_is_left_empty(client: AsyncClient, monkeypatch):
-    monkeypatch.setattr(settings, "edesy_agent_id", "agent-test")
+    monkeypatch.setattr(settings, "edesy_web_enquiry_agent_id", "agent-web-test")
     await _post(client, _body(topic="General enquiry"))
     schedule = await CallSchedule.find_one()
     await schedule.set({CallSchedule.scheduled_at: datetime.now(UTC) - timedelta(seconds=1)})
