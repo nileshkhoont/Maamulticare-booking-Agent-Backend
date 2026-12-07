@@ -4,7 +4,7 @@ from beanie import PydanticObjectId
 
 from app.models.person import Person
 from app.schemas.common import PageParams
-from app.utils.validators import normalize_phone_number, strip_unresolved_placeholder
+from app.utils.validators import clean_person_name, normalize_phone_number
 
 
 class PersonRepository:
@@ -49,27 +49,29 @@ class PersonRepository:
         unsubstituted `{{token}}` is treated as "no name given" (see utils/validators.py):
         on 2026-09-22 this overwrote a real caller's name with the literal "{{full_name}}",
         and because agent-tool writes don't go through the admin PATCH endpoint there was no
-        audit-log entry to trace it by.
+        audit-log entry to trace it by. Empty text and placeholder words like "none" count as
+        "no name given" too (clean_person_name).
         """
-        full_name = strip_unresolved_placeholder(full_name)
+        full_name = clean_person_name(full_name)
         if full_name and person.full_name != full_name:
             person.full_name = full_name
             await person.save()
         return person
 
     async def get_or_create_by_phone(self, phone_number: str, full_name: str | None = None) -> Person:
-        """Used both by the inbound call.started webhook handler (we don't know the caller's
-        name yet, so a placeholder is used until the agent's identify_person tool call updates
-        it) and by that identify_person tool itself.
+        """Used by the agent tools (identify_person and the booking/callback tools) and by the
+        inbound call.ended webhook. A new person with no real name yet is stored with full_name
+        None, not a placeholder: the name is filled in later, when the caller gives it and the
+        agent sends it with book_appointment / reschedule_appointment / log_callback_request.
+        (Until 2026-12 the phone number was copied into full_name here, so identify_person
+        reported the name as already known and the agent never asked for it.)
         """
         phone_number = normalize_phone_number(phone_number)
         existing = await self.get_by_phone(phone_number)
         if existing:
             return await self.apply_name_if_given(existing, full_name)
 
-        person = Person(
-            full_name=strip_unresolved_placeholder(full_name) or phone_number, phone_number=phone_number
-        )
+        person = Person(full_name=clean_person_name(full_name), phone_number=phone_number)
         await person.insert()
         return person
 

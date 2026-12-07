@@ -26,6 +26,28 @@ def strip_unresolved_placeholder(value: str | None) -> str | None:
     return None if is_unresolved_placeholder(value) else value
 
 
+# Words an agent sends when it doesn't know the caller's name — the main agent's prompt itself
+# tells it to call identify_person with full_name="none" at the start of every call. They are
+# never a real name.
+_NO_NAME_WORDS = {"none", "null", "nil", "n/a", "unknown", "undefined"}
+
+
+def clean_person_name(value: str | None) -> str | None:
+    """A person's name as given to us, or None when no real name was given: empty text, an
+    unsubstituted `{{token}}`, or a placeholder word such as "none". A person with no known name
+    is stored with full_name None (the admin then shows the phone number) — never with the phone
+    number copied into full_name, which made the agent believe the name was already known and
+    skip asking for it.
+    """
+    value = strip_unresolved_placeholder(value)
+    if value is None:
+        return None
+    value = value.strip()
+    if not value or value.lower() in _NO_NAME_WORDS:
+        return None
+    return value
+
+
 def normalize_phone_number(raw: str) -> str:
     """Assumes India (+91) for a bare 10-digit number — every domestic caller/admin-entered
     number this business handles — and otherwise leaves the value alone. Never guesses a country
