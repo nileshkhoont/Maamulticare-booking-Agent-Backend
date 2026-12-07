@@ -18,7 +18,7 @@ from app.db.mongodb import close_db, connect_db
 from app.integrations.edesy.client import edesy_client
 from app.integrations.edesy.prompts import (
     build_call_variables,
-    build_web_enquiry_variables,
+    build_web_enquiry_call_variables,
     render_admin_instructions_context,
 )
 from app.models.call_schedule import CallSchedule
@@ -31,13 +31,28 @@ from app.workers.celery_app import celery_app
 logger = get_logger(__name__)
 
 
+def _resolve_outbound_agent_id(call_purpose: CallPurpose | str) -> str | None:
+    """Returns the Edesy agent ID for regular outbound queue calls.
+
+    - web_enquiry -> EDESY_WEB_ENQUIRY_AGENT_ID ONLY (never falls back to EDESY_AGENT_ID)
+    - others      -> EDESY_AGENT_ID
+    """
+    purpose_val = call_purpose.value if isinstance(call_purpose, CallPurpose) else str(call_purpose)
+    if purpose_val == CallPurpose.web_enquiry.value:
+        return (settings.edesy_web_enquiry_agent_id or "").strip() or None
+    return (settings.edesy_agent_id or "").strip() or None
+
+
 async def dispatch_due_calls_once() -> int:
     """Core dispatch logic — assumes the DB is already connected. Shared by the standalone Celery
     task below and by workers/inprocess_scheduler.py (a Redis/Celery-free dev fallback that runs
     this same logic on a timer inside the API process itself).
     """
-    if not settings.edesy_agent_id:
-        logger.warning("outbound_call_task_skipped", reason="EDESY_AGENT_ID not configured")
+    if not (settings.edesy_agent_id or settings.edesy_web_enquiry_agent_id):
+        logger.warning(
+            "outbound_call_task_skipped",
+            reason="Neither EDESY_AGENT_ID nor EDESY_WEB_ENQUIRY_AGENT_ID is configured",
+        )
         return 0
     # EDESY_FROM_NUMBER is intentionally optional, not a dispatch-blocking requirement: when unset,
     # from_number below is None, EdesyPlaceCallRequest.fromNumber is omitted from the request body,
@@ -60,6 +75,21 @@ async def dispatch_due_calls_once() -> int:
         ],
     )
     for candidate in due:
+        agent_id = _resolve_outbound_agent_id(candidate.call_purpose)
+        if not agent_id:
+            reason = (
+                "EDESY_WEB_ENQUIRY_AGENT_ID not configured"
+                if candidate.call_purpose == CallPurpose.web_enquiry
+                else "EDESY_AGENT_ID not configured"
+            )
+            logger.warning(
+                "outbound_call_task_skipped",
+                schedule_id=str(candidate.id),
+                call_purpose=candidate.call_purpose,
+                reason=reason,
+            )
+            continue
+
         # Atomic pending -> in_progress claim (also stamps dispatched_at). If it returns None,
         # another overlapping tick already claimed this row, or an admin cancelled it since
         # list_due read it — either way, it must not be placed by this tick.
@@ -91,7 +121,6 @@ async def dispatch_due_calls_once() -> int:
             if upcoming_appointments
             else await appointment_repository.get_active_for_person(schedule.person_id)
         )
-        variables = build_call_variables(person, upcoming_appointments, last_expired_appointment)
         if schedule.call_purpose == CallPurpose.web_enquiry:
             # Latest form linked to this call (several forms can share one pending call).
             enquiry = (
@@ -99,11 +128,15 @@ async def dispatch_due_calls_once() -> int:
                 .sort(-WebEnquiry.created_at)
                 .first_or_none()
             )
-            variables.update(build_web_enquiry_variables(enquiry))
+            variables = build_web_enquiry_call_variables(
+                person, upcoming_appointments, last_expired_appointment, enquiry
+            )
+        else:
+            variables = build_call_variables(person, upcoming_appointments, last_expired_appointment)
 
         try:
             result = await edesy_client.place_call(
-                agent_id=settings.edesy_agent_id,
+                agent_id=agent_id,
                 phone_number=person.phone_number,
                 from_number=settings.edesy_from_number,
                 context=context,

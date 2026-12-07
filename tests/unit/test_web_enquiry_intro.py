@@ -1,7 +1,10 @@
 from datetime import UTC, datetime
 
-from app.integrations.edesy.prompts.call_variables import build_web_enquiry_variables, web_enquiry_intro
-from app.models.web_enquiry import WebEnquiry
+from app.integrations.edesy.prompts.call_variables import (
+    build_web_enquiry_variables,
+    web_enquiry_intro,
+)
+from app.models.web_enquiry import WebEnquiry, WebEnquiryFile
 
 
 def _enquiry(**fields) -> WebEnquiry:
@@ -38,3 +41,34 @@ def test_report_form_and_missing_enquiry_use_the_plain_intro():
         "Tame amaari website par request mokli hati."
     )
     assert build_web_enquiry_variables(None)["web_enquiry_intro"] == "Tame amaari website par request mokli hati."
+
+
+def test_null_fields_serialize_to_empty_strings_and_files_set_submitted():
+    variables = build_web_enquiry_variables(
+        _enquiry(
+            form_type="teleconsult_booking",
+            patient_type="domestic",
+            red_flags=["weakness", "fever"],
+            files_expected=1,
+            files=[
+                WebEnquiryFile(
+                    id="f1",
+                    original_name="mri.pdf",
+                    content_type="application/pdf",
+                    size_bytes=1234,
+                    stored_name="rand.pdf",
+                    access_url="https://example.com/file",
+                    uploaded_at=datetime.now(UTC),
+                )
+            ],
+        )
+    )
+    assert all(isinstance(v, str) for v in variables.values())
+    assert variables["web_enquiry_country"] == ""
+    assert variables["web_enquiry_duration"] == ""
+    assert variables["web_enquiry_centre"] == ""
+    assert variables["web_enquiry_files_expected"] == "1"
+    assert variables["web_enquiry_files_uploaded_count"] == "1"
+    assert variables["web_enquiry_reports_submitted"] == "true"
+    assert "weakness" in variables["web_enquiry_red_flags"].lower()
+    assert "fever" in variables["web_enquiry_red_flags"].lower()
