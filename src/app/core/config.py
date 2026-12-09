@@ -95,6 +95,13 @@ class Settings(BaseSettings):
 
     # call_schedules queue worker
     outbound_call_poll_interval_seconds: int = 30
+    # Auto-retry for admin-scheduled, callback-request and website-enquiry calls that don't
+    # connect: total calls placed (first call + retries), and the wait before each retry.
+    # Set via SCHEDULED_CALL_RETRY_MAX_ATTEMPTS / SCHEDULED_CALL_RETRY_GAP_MINUTES in .env — the
+    # values here are only a fallback if those lines are missing. Reminder calls keep their own
+    # reminder_* retry settings below.
+    scheduled_call_retry_max_attempts: int = 3
+    scheduled_call_retry_gap_minutes: int = 5
 
     # Appointment confirmation & reminder calls
     reminders_enabled: bool = False

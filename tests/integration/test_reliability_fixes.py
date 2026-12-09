@@ -111,7 +111,13 @@ async def test_1a_live_call_scheduled_long_ago_is_not_swept_as_missed(edesy_agen
 @pytest.mark.asyncio
 async def test_1a_call_dispatched_long_ago_with_no_webhook_is_still_swept(business_config):
     person = await _person("+919811000002")
-    schedule = await _schedule(person, status="in_progress", dispatched_at=datetime.now(UTC) - LONG_AGO)
+    # Last allowed attempt, so the sweep marks it missed (earlier attempts are retried instead).
+    schedule = await _schedule(
+        person,
+        status="in_progress",
+        dispatched_at=datetime.now(UTC) - LONG_AGO,
+        attempt_number=settings.scheduled_call_retry_max_attempts,
+    )
 
     assert await sweep_stuck_schedules_once() == 1
     assert (await CallSchedule.get(schedule.id)).status == "missed"

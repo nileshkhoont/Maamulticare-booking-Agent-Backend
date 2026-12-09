@@ -190,16 +190,23 @@ class CallService:
             logger.info("call_updated", call_id=str(call.id), edesy_call_id=call_sid, call_status=call_status)
 
         if schedule:
-            # No auto-retry on failure/no-answer — a missed schedule just stays missed; an admin
-            # (or the person themselves, via a callback request) must schedule a new call.
             # "busy" means the person DID pick up (and asked for a callback, which is logged as its
             # own person_requested_callback schedule) — the scheduled call itself was completed.
-            schedule.status = (
-                CallScheduleStatus.completed
-                if call_status in (CallStatus.answered, CallStatus.busy)
-                else CallScheduleStatus.missed
-            )
-            await schedule.save()
+            if call_status in (CallStatus.answered, CallStatus.busy):
+                schedule.status = CallScheduleStatus.completed
+                await schedule.save()
+            else:
+                # Not connected: retried after a short gap while attempts are left (admin-scheduled,
+                # callback and web-enquiry calls only), otherwise marked missed so the admin can
+                # re-schedule it — see call_schedule_repository.retry_or_mark_missed.
+                new_status = await call_schedule_repository.retry_or_mark_missed(schedule)
+                logger.info(
+                    "call_schedule_not_connected",
+                    schedule_id=str(schedule.id),
+                    attempt=schedule.attempt_number,
+                    call_status=call_status,
+                    new_status=new_status,
+                )
 
         await self._link_appointment_created_during_call(call, start_time, end_time)
 

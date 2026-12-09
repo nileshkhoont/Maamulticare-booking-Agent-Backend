@@ -1,11 +1,20 @@
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from beanie import PydanticObjectId, UpdateResponse
 from beanie.operators import Set
 
+from app.core.config import settings
 from app.core.constants import CallPurpose, CallScheduleStatus
 from app.models.call_schedule import CallSchedule
 from app.schemas.common import PageParams
+
+# Purposes that are retried automatically when a call doesn't connect. Reminder calls are left
+# out on purpose: reminder_planner_task already plans their own retries as separate rows.
+AUTO_RETRY_PURPOSES = (
+    CallPurpose.admin_scheduled,
+    CallPurpose.person_requested_callback,
+    CallPurpose.web_enquiry,
+)
 
 
 class CallScheduleRepository:
@@ -146,15 +155,48 @@ class CallScheduleRepository:
             },
         ).to_list()
 
-    async def mark_missed_if_still_in_progress(self, schedule: CallSchedule) -> bool:
-        """Conditional write for the stuck sweep: only flips the row if it is STILL in_progress, so
-        a call.ended webhook that landed after the sweep read the row is never overwritten.
+    async def retry_or_mark_missed(self, schedule: CallSchedule) -> CallScheduleStatus | None:
+        """Called when an attempt did not connect (Edesy reported no answer/failed, Edesy refused
+        to place the call, or no result arrived in time). For AUTO_RETRY_PURPOSES with attempts
+        left, the SAME row goes back to pending, due again after the retry gap, with
+        attempt_number + 1 — the admin keeps seeing one row. Otherwise the row becomes missed.
+
+        One conditional write, matched on the row still being in_progress AT THIS attempt_number:
+        a duplicate/late webhook, or the stuck sweep racing the webhook, can never count the same
+        failed attempt twice or overwrite a result already saved. edesy_call_id is kept until the
+        next dispatch overwrites it, so a late webhook for this attempt still links its call record.
+        Returns the status written, or None if the row had already moved on (nothing changed).
         """
+        can_retry = (
+            schedule.call_purpose in AUTO_RETRY_PURPOSES
+            and schedule.attempt_number < settings.scheduled_call_retry_max_attempts
+        )
+        if can_retry:
+            new_status = CallScheduleStatus.pending
+            update = Set(
+                {
+                    CallSchedule.status: new_status,
+                    CallSchedule.scheduled_at: datetime.now(UTC)
+                    + timedelta(minutes=settings.scheduled_call_retry_gap_minutes),
+                    CallSchedule.attempt_number: schedule.attempt_number + 1,
+                }
+            )
+        else:
+            new_status = CallScheduleStatus.missed
+            update = Set({CallSchedule.status: new_status})
+
+        # A row stored without attempt_number at all is attempt 1 (the model's default).
+        attempt_match = (
+            {"attempt_number": {"$in": [1, None]}}
+            if schedule.attempt_number == 1
+            else {"attempt_number": schedule.attempt_number}
+        )
         result = await CallSchedule.find_one(
             CallSchedule.id == schedule.id,
             CallSchedule.status == CallScheduleStatus.in_progress,
-        ).update(Set({CallSchedule.status: CallScheduleStatus.missed}))
-        return result.modified_count == 1
+            attempt_match,
+        ).update(update)
+        return new_status if result.modified_count == 1 else None
 
     async def list_filtered(
         self,

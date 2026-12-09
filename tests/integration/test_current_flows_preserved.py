@@ -135,8 +135,9 @@ async def test_dispatch_skips_schedules_not_yet_due(edesy_agent, business_config
 
 @pytest.mark.asyncio
 async def test_dispatch_failure_marks_schedule_missed(edesy_agent, business_config):
+    """On the LAST allowed attempt (earlier attempts are retried — see test_scheduled_call_retry.py)."""
     person = await _person("+919800000003")
-    schedule = await _due_schedule(person)
+    schedule = await _due_schedule(person, attempt_number=settings.scheduled_call_retry_max_attempts)
 
     with patch(PLACE_CALL, AsyncMock(side_effect=EdesyIntegrationError("boom"))):
         assert await dispatch_due_calls_once() == 0
@@ -186,8 +187,9 @@ async def test_dispatch_then_answered_webhook_completes_schedule(
 async def test_dispatch_then_no_answer_webhook_marks_schedule_missed(
     client: AsyncClient, edesy_agent, business_config
 ):
+    """On the LAST allowed attempt (earlier attempts are retried — see test_scheduled_call_retry.py)."""
     person = await _person("+919800000006")
-    schedule = await _due_schedule(person)
+    schedule = await _due_schedule(person, attempt_number=settings.scheduled_call_retry_max_attempts)
     with patch(PLACE_CALL, AsyncMock(return_value=EdesyPlaceCallResponse(call_id="sid-e2e-2"))):
         await dispatch_due_calls_once()
 
@@ -198,10 +200,17 @@ async def test_dispatch_then_no_answer_webhook_marks_schedule_missed(
 
 @pytest.mark.asyncio
 async def test_sweep_marks_long_stuck_in_progress_schedule_missed(business_config):
-    """A schedule in_progress for hours with no webhook ever arriving is still swept to missed."""
+    """A schedule in_progress for hours with no webhook ever arriving is still swept to missed
+    (on its last allowed attempt — earlier attempts are retried, see test_scheduled_call_retry.py)."""
     person = await _person("+919800000007")
     long_ago = datetime.now(UTC) - timedelta(hours=2)
-    schedule = await _due_schedule(person, status="in_progress", created_at=long_ago, updated_at=long_ago)
+    schedule = await _due_schedule(
+        person,
+        status="in_progress",
+        created_at=long_ago,
+        updated_at=long_ago,
+        attempt_number=settings.scheduled_call_retry_max_attempts,
+    )
 
     assert await sweep_stuck_schedules_once() == 1
     assert (await CallSchedule.get(schedule.id)).status == "missed"

@@ -31,6 +31,8 @@ class CallScheduleOut(BaseModel):
     admin_instructions: str | None = None
     notes: str | None = None
     status: CallScheduleStatus
+    # 1 = first call; 2 and 3 = automatic retries after the earlier attempt didn't connect.
+    attempt_number: int = 1
     created_by: str | None = None
     edesy_call_id: str | None = None
     created_at: datetime
