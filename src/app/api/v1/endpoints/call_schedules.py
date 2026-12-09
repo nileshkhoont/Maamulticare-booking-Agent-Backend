@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 
 from app.api.deps import get_current_admin, get_page_params
 from app.core.constants import CallPurpose, CallScheduleStatus
@@ -33,15 +33,32 @@ def _to_out(schedule: CallSchedule, person: Person | None = None) -> CallSchedul
         admin_instructions=schedule.admin_instructions,
         notes=schedule.notes,
         status=schedule.status,
+        attempt_number=schedule.attempt_number,
         created_by=schedule.created_by,
         edesy_call_id=schedule.edesy_call_id,
         created_at=schedule.created_at,
     )
 
 
+def _parse_statuses(raw: str | None) -> list[CallScheduleStatus] | None:
+    """`status` accepts one value or a comma-separated list (e.g. "missed,no_response")."""
+    if not raw:
+        return None
+    values = [v.strip() for v in raw.split(",") if v.strip()]
+    try:
+        return [CallScheduleStatus(v) for v in values] or None
+    except ValueError:
+        allowed = ", ".join(s.value for s in CallScheduleStatus)
+        raise HTTPException(
+            status_code=422, detail=f"Invalid status in '{raw}'. Allowed values: {allowed}"
+        ) from None
+
+
 @router.get("", response_model=Page[CallScheduleOut])
 async def list_call_schedules(
-    status: CallScheduleStatus | None = Query(default=None),
+    status: str | None = Query(
+        default=None, description="One status, or several comma-separated (e.g. missed,no_response)"
+    ),
     call_purpose: CallPurpose | None = Query(default=None),
     q: str | None = Query(default=None, description="Search by person name or phone number"),
     date_from: datetime | None = Query(default=None, description="scheduled_at >= (inclusive)"),
@@ -50,6 +67,7 @@ async def list_call_schedules(
     _: Admin = Depends(get_current_admin),
 ) -> Page[CallScheduleOut]:
     """The outbound calling queue view (pending/completed/missed) — PDF §3."""
+    statuses = _parse_statuses(status)
     person_ids: list[str] | None = None
     if q:
         person_ids = await person_repository.find_ids_matching(q)
@@ -58,7 +76,7 @@ async def list_call_schedules(
 
     items, total = await call_schedule_repository.list_filtered(
         page,
-        status=status,
+        statuses=statuses,
         call_purpose=call_purpose,
         person_ids=person_ids,
         date_from=ensure_utc(date_from) if date_from else None,

@@ -3,7 +3,6 @@ from datetime import datetime, timedelta
 from beanie.operators import Set
 
 from app.core.constants import (
-    CallOutcome,
     CallPurpose,
     CallScheduleStatus,
     CallStatus,
@@ -19,6 +18,13 @@ from app.models.call import Call
 from app.repositories.call_repository import call_repository
 from app.repositories.call_schedule_repository import call_schedule_repository
 from app.repositories.person_repository import person_repository
+from app.services.call_outcome_rules import (
+    is_patient_speaker,
+    map_outcome,
+    norm,
+    not_reached_status,
+    schedule_result,
+)
 
 # Slack around the call's own start/end (from Edesy's reported duration) to absorb clock skew
 # between Edesy and this server, and the second or two between the tool call and the webhook.
@@ -26,22 +32,16 @@ _LINK_WINDOW_SLACK = timedelta(minutes=2)
 
 logger = get_logger(__name__)
 
-# Confirmed-real value: "CALLBACK_SCHEDULED" (2026-09-17 capture). The others are reasonable
-# best-effort guesses at Vani's disposition vocabulary, not confirmed — an unmapped disposition
-# is logged (edesy_unmapped_disposition) rather than silently miscategorized, so real values can
-# be added here as they're observed.
-_DISPOSITION_TO_OUTCOME: dict[str, CallOutcome] = {
-    "callback_scheduled": CallOutcome.callback_requested,
-    "appointment_booked": CallOutcome.appointment_booked,
-    "appointment_rescheduled": CallOutcome.appointment_rescheduled,
-    "appointment_confirmed": CallOutcome.appointment_confirmed,
-    "confirmation_declined": CallOutcome.confirmation_declined,
-    "no_action": CallOutcome.no_action_taken,
-    "no_action_taken": CallOutcome.no_action_taken,
-}
 
-# Likewise unconfirmed beyond "completed" (status) and "USER_REQUEST" (endReason, a successful
-# end) — matched case-insensitively against both outcome.status and outcome.endReason. Anything
+def _patient_silent(event: CallEndedEvent) -> bool:
+    """The person never said a word: no transcript line from them, and Edesy counted no turn."""
+    spoke = any(turn.text.strip() and is_patient_speaker(turn.speaker) for turn in event.transcript)
+    return not spoke and not (event.call.turnCount or 0) > 0
+
+
+# Call status keywords — unconfirmed beyond "completed" (status), "USER_REQUEST" (endReason, a
+# successful end) and "NOT_CONNECTED" (endReason of a call that never connected, seen once) —
+# matched case-insensitively against both outcome.status and outcome.endReason. Anything
 # that doesn't match falls back to CallStatus.failed with a logged warning rather than being
 # silently assumed to be either success or a specific failure type.
 _FAILURE_KEYWORDS: dict[str, CallStatus] = {
@@ -49,11 +49,14 @@ _FAILURE_KEYWORDS: dict[str, CallStatus] = {
     "no-answer": CallStatus.no_answer,
     "noanswer": CallStatus.no_answer,
     "voicemail": CallStatus.no_answer,
-    "busy": CallStatus.busy,
+    # A "busy" status/end reason is the phone line being busy — not the person asking to be called
+    # later, which is CallStatus.busy (disposition CALLBACK_SCHEDULED, handled first below).
+    "busy": CallStatus.line_busy,
     "failed": CallStatus.failed,
     "error": CallStatus.failed,
     "rejected": CallStatus.failed,
     "declined": CallStatus.failed,
+    "not_connected": CallStatus.failed,
 }
 
 
@@ -78,20 +81,16 @@ def _map_call_status(outcome: OutcomeInfo | None, is_outbound: bool = False) -> 
     return CallStatus.failed
 
 
-def _map_outcome(outcome: OutcomeInfo | None) -> CallOutcome | None:
-    if outcome is None or not outcome.disposition:
-        return None
-    mapped = _DISPOSITION_TO_OUTCOME.get(outcome.disposition.strip().lower())
-    if mapped is None:
-        logger.info("edesy_unmapped_disposition", disposition=outcome.disposition)
-    return mapped
-
-
 class CallService:
     """Call lifecycle + outcome recording, driven by Vani's single call.ended webhook (see
     integrations/edesy/webhook_events.py for why call.started/call.failed are no longer assumed
     to exist as separate events). Creates the `calls` document AND finalizes it in one shot, since
     this is the only event we get for a call's entire lifecycle.
+
+    Exception: when the person stays silent or hangs up, the webhook has no Outcome (Edesy sets it
+    afterwards). The call is then saved as No Answer (silent) / Answered (spoke) with no Outcome,
+    and the scheduled call is left in_progress for workers/tasks/call_status_check_task.py, which
+    reads Edesy's Outcome and decides; recording_backfill_task.py fills any Outcome still missing.
     """
 
     async def handle_call_ended(self, event: CallEndedEvent) -> Call:
@@ -103,7 +102,23 @@ class CallService:
         schedule = await call_schedule_repository.get_by_edesy_call_id(call_sid)
 
         is_outbound = schedule is not None or (event.call.direction or "").lower() == "outbound"
-        call_status = _map_call_status(event.outcome, is_outbound)
+        disposition = event.outcome.disposition if event.outcome else None
+        connected = event.outcome is not None and norm(event.outcome.status) == "COMPLETED"
+        patient_silent = _patient_silent(event)
+        # A connected outbound call whose webhook has no Outcome (the person stayed silent or hung
+        # up — Edesy only fills the Outcome in afterwards): the scheduled call is left in_progress
+        # for workers/tasks/call_status_check_task.py, which reads Edesy's Outcome and decides.
+        outcome_pending = is_outbound and connected and not norm(disposition)
+        not_reached = (
+            not_reached_status(disposition, patient_silent)
+            if is_outbound and connected and not outcome_pending
+            else None
+        )
+        if outcome_pending and patient_silent:
+            # Shown as No Answer right away; the Outcome label follows from Edesy's API.
+            call_status = CallStatus.no_answer
+        else:
+            call_status = not_reached or _map_call_status(event.outcome, is_outbound)
         end_time = event.timestamp
         duration = event.call.duration
         start_time = end_time - timedelta(seconds=duration) if end_time and duration is not None else None
@@ -114,13 +129,20 @@ class CallService:
         # "DISPOSITION (end reason)" placeholder for calls that genuinely never got one (e.g. a
         # no-answer/voicemail call never reaches end_call with a summary at all).
         real_call_summary = event.resolved_call_summary()
-        logger.info("edesy_call_summary_resolved" if real_call_summary else "edesy_call_summary_missing", call_sid=call_sid)
+        logger.info(
+            "edesy_call_summary_resolved" if real_call_summary else "edesy_call_summary_missing",
+            call_sid=call_sid,
+        )
         transcript_summary = real_call_summary
-        if transcript_summary is None and event.outcome and (event.outcome.disposition or event.outcome.endReason):
+        if (
+            transcript_summary is None
+            and event.outcome
+            and (event.outcome.disposition or event.outcome.endReason)
+        ):
             transcript_summary = (
                 f"{event.outcome.disposition or 'Unknown outcome'} ({event.outcome.endReason or 'n/a'})"
             )
-        outcome = _map_outcome(event.outcome)
+        outcome = map_outcome(disposition)
         recording_url = await self._fetch_recording_url(call_sid)
 
         if call is None:
@@ -165,6 +187,7 @@ class CallService:
                 transcript_summary=transcript_summary,
                 recording_url=recording_url,
                 edesy_call_id=call_sid,
+                edesy_conversation_id=event.call.id,
                 outcome=outcome,
             )
             await call.insert()
@@ -183,23 +206,52 @@ class CallService:
                 call.start_time = start_time
             call.transcript = transcript_text
             call.transcript_summary = transcript_summary
-            call.outcome = outcome
+            if event.call.id:
+                call.edesy_conversation_id = event.call.id
+            # Never wipe an Outcome already filled in from Edesy's API with a webhook that has none.
+            if outcome is not None:
+                call.outcome = outcome
             if recording_url:
                 call.recording_url = recording_url
             await call.save()
             logger.info("call_updated", call_id=str(call.id), edesy_call_id=call_sid, call_status=call_status)
 
         if schedule:
-            # No auto-retry on failure/no-answer — a missed schedule just stays missed; an admin
-            # (or the person themselves, via a callback request) must schedule a new call.
+            if outcome_pending:
+                # Decided by the 1-minute status check once Edesy's Outcome is in (see above).
+                logger.info(
+                    "call_schedule_outcome_pending",
+                    schedule_id=str(schedule.id),
+                    attempt=schedule.attempt_number,
+                    patient_silent=patient_silent,
+                )
             # "busy" means the person DID pick up (and asked for a callback, which is logged as its
             # own person_requested_callback schedule) — the scheduled call itself was completed.
-            schedule.status = (
-                CallScheduleStatus.completed
-                if call_status in (CallStatus.answered, CallStatus.busy)
-                else CallScheduleStatus.missed
-            )
-            await schedule.save()
+            elif call_status in (CallStatus.answered, CallStatus.busy):
+                schedule.status = CallScheduleStatus.completed
+                await schedule.save()
+            elif not_reached is not None and schedule_result(schedule.call_purpose, True) == "completed":
+                # Reminder calls: Edesy connected the call, so — exactly as before — the reminder
+                # counts as completed; the reminder planner decides on its own follow-up attempt.
+                schedule.status = CallScheduleStatus.completed
+                await schedule.save()
+            else:
+                # Nobody reached: retried after a short gap while attempts are left
+                # (admin-scheduled, callback and web-enquiry calls only). After the last attempt
+                # it becomes no_response if the call connected but nobody was reached, otherwise
+                # missed — both get the Re-schedule button. See retry_or_finalize.
+                final_status = (
+                    CallScheduleStatus.no_response if not_reached is not None else CallScheduleStatus.missed
+                )
+                new_status = await call_schedule_repository.retry_or_finalize(schedule, final_status)
+                logger.info(
+                    "call_schedule_not_connected",
+                    schedule_id=str(schedule.id),
+                    attempt=schedule.attempt_number,
+                    call_status=call_status,
+                    disposition=event.outcome.disposition if event.outcome else None,
+                    new_status=new_status,
+                )
 
         await self._link_appointment_created_during_call(call, start_time, end_time)
 

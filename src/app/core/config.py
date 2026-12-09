@@ -95,6 +95,19 @@ class Settings(BaseSettings):
 
     # call_schedules queue worker
     outbound_call_poll_interval_seconds: int = 30
+    # Auto-retry for admin-scheduled, callback-request and website-enquiry calls that don't
+    # connect: total calls placed (first call + retries), and the wait before each retry.
+    # Set via SCHEDULED_CALL_RETRY_MAX_ATTEMPTS / SCHEDULED_CALL_RETRY_GAP_MINUTES in .env — the
+    # values here are only a fallback if those lines are missing. Reminder calls keep their own
+    # reminder_* retry settings below.
+    scheduled_call_retry_max_attempts: int = 3
+    scheduled_call_retry_gap_minutes: int = 5
+    # Edesy sends no webhook for calls that never connect (cut/declined/not picked up), so a
+    # periodic check asks Edesy for the status of every call still in progress after
+    # CALL_STATUS_CHECK_AFTER_MINUTES, every CALL_STATUS_CHECK_INTERVAL_SECONDS — see
+    # workers/tasks/call_status_check_task.py. Values here are only a fallback for .env.
+    call_status_check_interval_seconds: int = 60
+    call_status_check_after_minutes: int = 2
 
     # Appointment confirmation & reminder calls
     reminders_enabled: bool = False

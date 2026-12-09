@@ -11,6 +11,10 @@ celery_app.conf.beat_schedule = {
         "task": "app.workers.tasks.outbound_call_task.dispatch_due_calls",
         "schedule": settings.outbound_call_poll_interval_seconds,
     },
+    "check-in-progress-call-status": {
+        "task": "app.workers.tasks.call_status_check_task.check_in_progress_calls",
+        "schedule": settings.call_status_check_interval_seconds,
+    },
     "sweep-stuck-in-progress-schedules": {
         "task": "app.workers.tasks.missed_call_retry_task.sweep_stuck_schedules",
         "schedule": 600.0,  # every 10 minutes

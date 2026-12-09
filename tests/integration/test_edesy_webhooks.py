@@ -182,6 +182,7 @@ async def test_outbound_call_answered_normally_stays_answered(client: AsyncClien
 
 @pytest.mark.asyncio
 async def test_call_ended_failure_marks_missed_with_no_retry(client: AsyncClient):
+    """On the LAST allowed attempt (earlier attempts are retried — see test_scheduled_call_retry.py)."""
     schedule = CallSchedule(
         person_id="person-y",
         scheduled_at=datetime.now(UTC),
@@ -189,6 +190,7 @@ async def test_call_ended_failure_marks_missed_with_no_retry(client: AsyncClient
         requested_by="admin",
         status="in_progress",
         edesy_call_id="sid-outbound-2",
+        attempt_number=settings.scheduled_call_retry_max_attempts,
     )
     await schedule.insert()
 

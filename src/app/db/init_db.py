@@ -39,7 +39,7 @@ CALL_SCHEDULES_VALIDATOR = {
                 ]
             },
             "requested_by": {"enum": ["admin", "system", "person"]},
-            "status": {"enum": ["pending", "in_progress", "completed", "missed", "cancelled"]},
+            "status": {"enum": ["pending", "in_progress", "completed", "missed", "no_response", "cancelled"]},
         },
     }
 }
@@ -54,15 +54,23 @@ CALLS_VALIDATOR = {
                 "enum": ["inbound", "outbound_admin_scheduled", "outbound_reminder", "outbound_web_enquiry"]
             },
             "direction": {"enum": ["inbound", "outbound"]},
-            "call_status": {"enum": ["answered", "missed", "failed", "busy", "no_answer"]},
+            "call_status": {"enum": ["answered", "missed", "failed", "busy", "no_answer", "line_busy"]},
             "outcome": {
                 "enum": [
-                    "appointment_booked",
-                    "appointment_rescheduled",
-                    "appointment_confirmed",
-                    "confirmation_declined",
+                    "success",
+                    "not_interested",
                     "callback_requested",
-                    "no_action_taken",
+                    "no_decision",
+                    "no_response",
+                    "no_answer",
+                    "voicemail",
+                    "busy",
+                    "failed",
+                    "call_time_limit",
+                    "wrong_number",
+                    "do_not_call",
+                    "transferred",
+                    "other",
                     None,
                 ]
             },

@@ -10,6 +10,7 @@ import asyncio
 
 from app.core.config import settings
 from app.core.logging import get_logger
+from app.workers.tasks.call_status_check_task import check_in_progress_calls_once
 from app.workers.tasks.google_calendar_push_task import push_pending_google_calendar_appointments_once
 from app.workers.tasks.google_calendar_reconciliation_task import reconcile_google_calendar_once
 from app.workers.tasks.missed_call_retry_task import sweep_stuck_schedules_once
@@ -24,6 +25,7 @@ logger = get_logger(__name__)
 
 _dispatch_task: asyncio.Task | None = None
 _sweep_task: asyncio.Task | None = None
+_call_status_check_task: asyncio.Task | None = None
 _recording_task: asyncio.Task | None = None
 _google_calendar_push_task: asyncio.Task | None = None
 _google_calendar_reconciliation_task: asyncio.Task | None = None
@@ -58,6 +60,17 @@ async def _sweep_loop() -> None:
                 logger.info("inprocess_scheduler_swept", count=swept)
         except Exception:
             logger.exception("inprocess_scheduler_sweep_error")
+
+
+async def _call_status_check_loop() -> None:
+    while True:
+        await asyncio.sleep(settings.call_status_check_interval_seconds)
+        try:
+            settled = await check_in_progress_calls_once()
+            if settled:
+                logger.info("inprocess_scheduler_call_status_checked", count=settled)
+        except Exception:
+            logger.exception("inprocess_scheduler_call_status_check_error")
 
 
 async def _recording_backfill_loop() -> None:
@@ -138,7 +151,7 @@ async def _reminder_dispatch_loop() -> None:
 
 
 def start() -> None:
-    global _dispatch_task, _sweep_task, _recording_task
+    global _dispatch_task, _sweep_task, _call_status_check_task, _recording_task
     global _google_calendar_push_task, _google_calendar_reconciliation_task
     global _whatsapp_push_task, _whatsapp_reconciliation_task
     global _reminder_planner_task, _reminder_dispatch_task
@@ -146,6 +159,8 @@ def start() -> None:
         _dispatch_task = asyncio.create_task(_dispatch_loop())
     if _sweep_task is None:
         _sweep_task = asyncio.create_task(_sweep_loop())
+    if _call_status_check_task is None:
+        _call_status_check_task = asyncio.create_task(_call_status_check_loop())
     if _recording_task is None:
         _recording_task = asyncio.create_task(_recording_backfill_loop())
     if _google_calendar_push_task is None:
@@ -168,13 +183,14 @@ def start() -> None:
 
 
 def stop() -> None:
-    global _dispatch_task, _sweep_task, _recording_task
+    global _dispatch_task, _sweep_task, _call_status_check_task, _recording_task
     global _google_calendar_push_task, _google_calendar_reconciliation_task
     global _whatsapp_push_task, _whatsapp_reconciliation_task
     global _reminder_planner_task, _reminder_dispatch_task
     for task in (
         _dispatch_task,
         _sweep_task,
+        _call_status_check_task,
         _recording_task,
         _google_calendar_push_task,
         _google_calendar_reconciliation_task,
@@ -187,6 +203,7 @@ def stop() -> None:
             task.cancel()
     _dispatch_task = None
     _sweep_task = None
+    _call_status_check_task = None
     _recording_task = None
     _google_calendar_push_task = None
     _google_calendar_reconciliation_task = None

@@ -134,6 +134,12 @@ async def dispatch_due_calls_once() -> int:
         else:
             variables = build_call_variables(person, upcoming_appointments, last_expired_appointment)
 
+        # Each attempt needs its own idempotency key: a retry re-uses this same row, and Edesy
+        # would treat a repeated key as a duplicate of the first call and not ring the phone.
+        # Attempt 1 keeps the plain row id, exactly as before.
+        idempotency_key = (
+            str(schedule.id) if schedule.attempt_number <= 1 else f"{schedule.id}-{schedule.attempt_number}"
+        )
         try:
             result = await edesy_client.place_call(
                 agent_id=agent_id,
@@ -141,20 +147,34 @@ async def dispatch_due_calls_once() -> int:
                 from_number=settings.edesy_from_number,
                 context=context,
                 variables=variables,
-                idempotency_key=str(schedule.id),
+                idempotency_key=idempotency_key,
             )
-            await schedule.update(Set({CallSchedule.edesy_call_id: result.call_id}))
+            await schedule.update(
+                Set(
+                    {
+                        CallSchedule.edesy_call_id: result.call_id,
+                        CallSchedule.edesy_conversation_id: result.conversation_id,
+                    }
+                )
+            )
             dispatched += 1
-            logger.info("outbound_call_dispatched", schedule_id=str(schedule.id), edesy_call_id=result.call_id)
+            logger.info(
+                "outbound_call_dispatched",
+                schedule_id=str(schedule.id),
+                edesy_call_id=result.call_id,
+                attempt=schedule.attempt_number,
+            )
         except EdesyIntegrationError as exc:
-            # No retry on a dispatch failure either — mark it missed and move on rather than
-            # looping. An admin has to schedule a new call if this needs to happen again.
+            # Not placed at all: retried after a short gap while attempts are left, otherwise
+            # marked missed — see call_schedule_repository.retry_or_finalize.
+            new_status = await call_schedule_repository.retry_or_finalize(schedule)
             logger.error(
                 "outbound_call_dispatch_failed",
                 schedule_id=str(schedule.id),
+                attempt=schedule.attempt_number,
+                new_status=new_status,
                 error=str(exc),
             )
-            await schedule.update(Set({CallSchedule.status: CallScheduleStatus.missed}))
     return dispatched
 
 

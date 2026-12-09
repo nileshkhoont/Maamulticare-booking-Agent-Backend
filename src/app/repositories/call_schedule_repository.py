@@ -1,11 +1,20 @@
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from beanie import PydanticObjectId, UpdateResponse
 from beanie.operators import Set
 
+from app.core.config import settings
 from app.core.constants import CallPurpose, CallScheduleStatus
 from app.models.call_schedule import CallSchedule
 from app.schemas.common import PageParams
+
+# Purposes that are retried automatically when a call doesn't connect. Reminder calls are left
+# out on purpose: reminder_planner_task already plans their own retries as separate rows.
+AUTO_RETRY_PURPOSES = (
+    CallPurpose.admin_scheduled,
+    CallPurpose.person_requested_callback,
+    CallPurpose.web_enquiry,
+)
 
 
 class CallScheduleRepository:
@@ -146,28 +155,82 @@ class CallScheduleRepository:
             },
         ).to_list()
 
-    async def mark_missed_if_still_in_progress(self, schedule: CallSchedule) -> bool:
-        """Conditional write for the stuck sweep: only flips the row if it is STILL in_progress, so
-        a call.ended webhook that landed after the sweep read the row is never overwritten.
+    async def retry_or_finalize(
+        self,
+        schedule: CallSchedule,
+        final_status: CallScheduleStatus = CallScheduleStatus.missed,
+    ) -> CallScheduleStatus | None:
+        """Called when an attempt did not reach the person: it never connected (Edesy status
+        not_connected/failed, Edesy refused to place it, or no result arrived in time), or it
+        connected but nobody was reached (silent pick-up, voicemail, line busy ... — see
+        call_service.handle_call_ended). For AUTO_RETRY_PURPOSES with attempts left, the SAME row
+        goes back to pending, due again after the retry gap, with attempt_number + 1 — the admin
+        keeps seeing one row. Otherwise the row becomes `final_status`: missed (never connected)
+        or no_response (connected, nobody reached).
+
+        One conditional write, matched on the row still being in_progress AT THIS attempt_number:
+        a duplicate/late webhook, or the stuck sweep racing the webhook, can never count the same
+        failed attempt twice or overwrite a result already saved. edesy_call_id is kept until the
+        next dispatch overwrites it, so a late webhook for this attempt still links its call record.
+        Returns the status written, or None if the row had already moved on (nothing changed).
         """
-        result = await CallSchedule.find_one(
+        can_retry = (
+            schedule.call_purpose in AUTO_RETRY_PURPOSES
+            and schedule.attempt_number < settings.scheduled_call_retry_max_attempts
+        )
+        if can_retry:
+            new_status = CallScheduleStatus.pending
+            update = Set(
+                {
+                    CallSchedule.status: new_status,
+                    CallSchedule.scheduled_at: datetime.now(UTC)
+                    + timedelta(minutes=settings.scheduled_call_retry_gap_minutes),
+                    CallSchedule.attempt_number: schedule.attempt_number + 1,
+                }
+            )
+        else:
+            new_status = final_status
+            update = Set({CallSchedule.status: new_status})
+
+        result = await self._find_in_progress_attempt(schedule).update(update)
+        return new_status if result.modified_count == 1 else None
+
+    async def mark_completed_if_in_progress(self, schedule: CallSchedule) -> bool:
+        """in_progress -> completed for THIS attempt only (same conditional match as
+        retry_or_finalize), so a status check racing the webhook can't overwrite a result already
+        saved. Returns whether it changed anything.
+        """
+        result = await self._find_in_progress_attempt(schedule).update(
+            Set({CallSchedule.status: CallScheduleStatus.completed})
+        )
+        return result.modified_count == 1
+
+    @staticmethod
+    def _find_in_progress_attempt(schedule: CallSchedule):
+        # A row stored without attempt_number at all is attempt 1 (the model's default).
+        attempt_match = (
+            {"attempt_number": {"$in": [1, None]}}
+            if schedule.attempt_number == 1
+            else {"attempt_number": schedule.attempt_number}
+        )
+        return CallSchedule.find_one(
             CallSchedule.id == schedule.id,
             CallSchedule.status == CallScheduleStatus.in_progress,
-        ).update(Set({CallSchedule.status: CallScheduleStatus.missed}))
-        return result.modified_count == 1
+            attempt_match,
+        )
 
     async def list_filtered(
         self,
         page: PageParams,
-        status: CallScheduleStatus | None = None,
+        statuses: list[CallScheduleStatus] | None = None,
         call_purpose: CallPurpose | None = None,
         person_ids: list[str] | None = None,
         date_from: datetime | None = None,
         date_to: datetime | None = None,
     ) -> tuple[list[CallSchedule], int]:
         conditions: list = [CallSchedule.is_deleted == False]  # noqa: E712
-        if status:
-            conditions.append(CallSchedule.status == status)
+        if statuses:
+            conditions.append({"status": {"$in": [s.value for s in statuses]}})
         if call_purpose:
             conditions.append(CallSchedule.call_purpose == call_purpose)
         if person_ids is not None:
