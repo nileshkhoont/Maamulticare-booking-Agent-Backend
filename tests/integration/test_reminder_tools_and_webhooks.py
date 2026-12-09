@@ -325,7 +325,7 @@ async def test_webhook_links_reminder_call_and_sets_schedule_completed(
         "agent": {"id": 12345},
         "outcome": {
             "status": "completed",
-            "disposition": "appointment_confirmed",
+            "disposition": "SUCCESS",
             "endReason": "USER_REQUEST",
         },
         "transcript": [
@@ -347,7 +347,7 @@ async def test_webhook_links_reminder_call_and_sets_schedule_completed(
     assert call.call_type == CallType.outbound_reminder
     assert call.appointment_id == str(apt.id)
     assert call.call_schedule_id == str(sched.id)
-    assert call.outcome == CallOutcome.appointment_confirmed
+    assert call.outcome == CallOutcome.success
     assert call.call_status == CallStatus.answered
 
     # Verify Schedule status updated to completed

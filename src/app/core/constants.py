@@ -87,17 +87,31 @@ class CallStatus(str, Enum):
     answered = "answered"
     missed = "missed"
     failed = "failed"
+    # The person picked up and asked to be called later (Edesy disposition CALLBACK_SCHEDULED).
     busy = "busy"
     no_answer = "no_answer"
+    # The phone line itself was busy (Edesy disposition BUSY) — nobody was reached.
+    line_busy = "line_busy"
 
 
 class CallOutcome(str, Enum):
-    appointment_booked = "appointment_booked"
-    appointment_rescheduled = "appointment_rescheduled"
-    appointment_confirmed = "appointment_confirmed"
-    confirmation_declined = "confirmation_declined"
+    """Edesy's call outcome (its `endDisposition`, sent in the webhook as outcome.disposition) —
+    see services/call_service.py's _DISPOSITION_TO_OUTCOME for the exact mapping."""
+
+    success = "success"
+    not_interested = "not_interested"
     callback_requested = "callback_requested"
-    no_action_taken = "no_action_taken"
+    no_decision = "no_decision"
+    no_response = "no_response"
+    no_answer = "no_answer"
+    voicemail = "voicemail"
+    busy = "busy"
+    failed = "failed"
+    call_time_limit = "call_time_limit"
+    wrong_number = "wrong_number"
+    do_not_call = "do_not_call"
+    transferred = "transferred"
+    other = "other"
 
 
 class CallPurpose(str, Enum):
@@ -138,6 +152,9 @@ class CallScheduleStatus(str, Enum):
     in_progress = "in_progress"
     completed = "completed"
     missed = "missed"
+    # The last attempt connected but the person was never reached (silent, voicemail, line busy,
+    # no answer or failed per Edesy's outcome) — see call_service.handle_call_ended.
+    no_response = "no_response"
     cancelled = "cancelled"
 
 

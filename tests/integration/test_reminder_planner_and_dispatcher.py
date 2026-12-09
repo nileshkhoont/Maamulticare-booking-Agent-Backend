@@ -475,7 +475,9 @@ async def test_dispatcher_uses_dedicated_agent_ids(monkeypatch):
     )
     await sched_day.insert()
 
-    fake_call_record = EdesyPlaceCallResponse(success=True, call_id="test-sid-day", status="initiated")
+    fake_call_record = EdesyPlaceCallResponse(
+        success=True, call_id="test-sid-day", conversation_id="test-conv-day", status="initiated"
+    )
 
     with patch("app.workers.tasks.reminder_dispatch_task.datetime") as mock_dt, \
          patch("app.workers.tasks.reminder_dispatch_task.edesy_client.place_call", new_callable=AsyncMock) as mock_place_call:
@@ -494,6 +496,11 @@ async def test_dispatcher_uses_dedicated_agent_ids(monkeypatch):
         sent_vars = mock_place_call.call_args.kwargs["variables"]
         assert sent_vars["appointment_id"] == str(apt_tomorrow.id)
         assert sent_vars["appointment_datetime"] == apt_tomorrow.appointment_datetime.isoformat()
+
+    # Both Edesy ids are saved — the conversationId is what the 1-minute status check looks up.
+    dispatched_day = await CallSchedule.get(sched_day.id)
+    assert dispatched_day.edesy_call_id == "test-sid-day"
+    assert dispatched_day.edesy_conversation_id == "test-conv-day"
 
     # Now test morning dispatch (within morning window 09:30)
     fake_morning_ist = _ist_dt(today_ist, "09:30")

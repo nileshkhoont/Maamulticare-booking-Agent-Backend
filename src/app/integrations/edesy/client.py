@@ -16,6 +16,7 @@ from app.core.logging import get_logger
 from app.integrations.edesy.schemas import (
     EdesyAgentResponse,
     EdesyAgentUpdateRequest,
+    EdesyCallDetail,
     EdesyCallSummary,
     EdesyPlaceCallRequest,
     EdesyPlaceCallResponse,
@@ -48,6 +49,7 @@ class EdesyClient:
         path: str,
         json: dict | None = None,
         retryable: bool = False,
+        not_found_ok: bool = False,
     ) -> httpx.Response:
         url = f"{self._base_url}{path}"
         attempt = 0
@@ -63,6 +65,9 @@ class EdesyClient:
                         raise EdesyIntegrationError(f"Voice agent API request failed: {exc}") from exc
                     await asyncio.sleep(BASE_BACKOFF_SECONDS * attempt)
                     continue
+
+                if response.status_code == 404 and not_found_ok:
+                    return response
 
                 if response.status_code >= 400:
                     if retryable and response.status_code in RETRYABLE_STATUS_CODES and attempt <= MAX_RETRIES:
@@ -128,16 +133,27 @@ class EdesyClient:
         return result
 
     async def list_calls(self, limit: int = 50) -> list[EdesyCallSummary]:
-        """The only place a call's recordingUrl has actually been observed — confirmed live
-        2026-09-22. `GET /api/v1/calls/{id}` (singular) 404s for both callSid and conversationId,
-        so despite the extra fetch this list is the real, working way to get one. The `callSid`
-        query param appears to be silently ignored (a filtered request returned the same
-        unfiltered results as an unfiltered one) — filter by callSid client-side instead.
+        """Recent calls, newest first (Edesy caps `limit` at 100). The `callSid` query param is
+        silently ignored (confirmed live 2026-09-22 and again 2026-12-09) — filter by callSid
+        client-side instead. Used for recordings (recording_backfill_task) and as the fallback
+        lookup for calls placed before edesy_conversation_id was saved (call_status_check_task).
         """
         response = await self._request("GET", f"/api/v1/calls?limit={limit}")
         body = response.json()
         calls = body.get("data", {}).get("calls", [])
         return [EdesyCallSummary.model_validate(c) for c in calls]
+
+    async def get_call(self, conversation_id: str) -> EdesyCallDetail | None:
+        """One call by Edesy's conversationId (NOT callSid) — its live status (dialing /
+        completed / not_connected / failed) and outcome (endDisposition). Confirmed working live
+        2026-12-09 (it 404'd on 2026-09-22). Returns None if Edesy doesn't know the call (404).
+        """
+        response = await self._request("GET", f"/api/v1/calls/{conversation_id}", not_found_ok=True)
+        if response.status_code == 404:
+            return None
+        body = response.json()
+        data = body.get("data", body) if isinstance(body.get("data"), dict) else body
+        return EdesyCallDetail.model_validate(data)
 
 
 edesy_client = EdesyClient()

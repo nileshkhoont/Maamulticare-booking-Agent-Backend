@@ -22,6 +22,9 @@ class CallSchedule(TimestampedDocument):
     attempt_number: int = 1
     created_by: str | None = None  # ref admins._id, null if system/agent-generated
     edesy_call_id: str | None = None  # set once outbound_call_task places the call with Edesy
+    # Edesy's conversationId for the same call — the key its single-call lookup
+    # (GET /api/v1/calls/{conversationId}) needs; used by workers/tasks/call_status_check_task.py.
+    edesy_conversation_id: str | None = None
     # When outbound_call_task claimed this row (pending -> in_progress). The stuck-schedule sweep
     # measures "in progress too long" from THIS, not from updated_at — updated_at is only ever set
     # at creation (nothing bumps it on save), so a call scheduled hours ahead looked "stuck" the

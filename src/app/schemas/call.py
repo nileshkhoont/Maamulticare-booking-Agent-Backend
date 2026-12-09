@@ -46,6 +46,7 @@ class DashboardStats(BaseModel):
     admin_scheduled_calls: int
     agent_scheduled_calls: int
     missed_calls: int
+    no_response_calls: int = 0
 
 
 class ToolResponse(BaseModel):

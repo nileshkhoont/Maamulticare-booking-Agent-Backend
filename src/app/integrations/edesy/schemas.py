@@ -74,12 +74,10 @@ class EdesyPlaceCallResponse(BaseModel):
 
 
 class EdesyCallSummary(BaseModel):
-    """One entry from `GET /api/v1/calls` — confirmed live 2026-09-22 (the shape
-    EdesyCallResponse/get_call guessed at was wrong: `GET /api/v1/calls/{id}` 404s for both
-    callSid and conversationId; the list endpoint below is the only place a recording has
-    actually been observed). recordingUrl is a Cloudflare-served link keyed by conversationId,
-    not callSid — `Cache-Control: max-age=31536000, immutable` on a real fetch suggests it's
-    durable, not a short-lived signed URL, but that's an observation, not a guarantee from Edesy.
+    """One entry from `GET /api/v1/calls` — confirmed live 2026-09-22. recordingUrl is a
+    Cloudflare-served link keyed by conversationId, not callSid — `Cache-Control:
+    max-age=31536000, immutable` on a real fetch suggests it's durable, not a short-lived signed
+    URL, but that's an observation, not a guarantee from Edesy.
     """
 
     conversationId: str
@@ -92,6 +90,24 @@ class EdesyCallSummary(BaseModel):
     recordingUrl: str | None = None
     source: str | None = None
     startTime: str | None = None
+    endTime: str | None = None
+
+
+class EdesyCallDetail(BaseModel):
+    """`GET /api/v1/calls/{conversationId}` — confirmed live 2026-12-09. `status` is one of
+    dialing / completed / not_connected / failed; `endDisposition` is the "Outcome" Edesy shows
+    (e.g. NO_DECISION) and matches the webhook's outcome.disposition. `disposition` is a separate,
+    coarser field (CUSTOM / NOT_QUALIFIED ...) that we don't use.
+    """
+
+    conversationId: str | None = None
+    callSid: str | None = None
+    status: str | None = None
+    answered: bool | None = None
+    duration: int | None = None
+    turnCount: int | None = None
+    disposition: str | None = None
+    endDisposition: str | None = None
     endTime: str | None = None
 
 

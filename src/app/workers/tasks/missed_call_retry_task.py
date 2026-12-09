@@ -1,8 +1,9 @@
-"""Safety-net sweep for call_schedules stuck `in_progress` past a reasonable window — catches the
-case where Edesy's webhook delivery for a placed call never arrived at all (delivery failure,
-dropped event, ...). A stuck entry counts as a not-connected attempt: admin-scheduled, callback and
-web-enquiry calls with attempts left are re-queued for a retry, everything else is marked `missed`
-(see call_schedule_repository.retry_or_mark_missed).
+"""Safety-net sweep for call_schedules stuck `in_progress` past a reasonable window — the backup
+for when neither Edesy's webhook (connected calls) nor workers/tasks/call_status_check_task.py
+(calls that never connected) settled the row: delivery failure, Edesy lookup errors, a call Edesy
+reports as completed but whose webhook never came, ... A stuck entry counts as a not-connected
+attempt: admin-scheduled, callback and web-enquiry calls with attempts left are re-queued for a
+retry, everything else is marked `missed` (see call_schedule_repository.retry_or_finalize).
 
 "In progress too long" is measured from dispatched_at (when the call was actually placed), and the
 write is conditional on the row still being in_progress — see call_schedule_repository.
@@ -29,7 +30,7 @@ async def sweep_stuck_schedules_once() -> int:
     cutoff = datetime.now(UTC) - timedelta(minutes=STUCK_THRESHOLD_MINUTES)
     stuck = await call_schedule_repository.list_stuck_in_progress(cutoff)
     for schedule in stuck:
-        new_status = await call_schedule_repository.retry_or_mark_missed(schedule)
+        new_status = await call_schedule_repository.retry_or_finalize(schedule)
         if new_status is not None:
             swept += 1
             logger.warning(

@@ -234,7 +234,14 @@ async def dispatch_reminder_calls_once() -> int:
                 context=context,
                 variables=variables,
             )
-            await schedule.update(Set({CallSchedule.edesy_call_id: place_call_resp.call_id}))
+            await schedule.update(
+                Set(
+                    {
+                        CallSchedule.edesy_call_id: place_call_resp.call_id,
+                        CallSchedule.edesy_conversation_id: place_call_resp.conversation_id,
+                    }
+                )
+            )
             dispatched_count += 1
             logger.info(
                 "reminder_call_dispatched",

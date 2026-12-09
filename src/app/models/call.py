@@ -26,6 +26,9 @@ class Call(TimestampedDocument):
     # back to this record. (Was `telephony_provider_call_id` in the original schema draft — Edesy
     # is the one and only telephony/voice provider here, so this is renamed for clarity.)
     edesy_call_id: str | None = None
+    # Edesy's conversationId (the webhook's call.id) — the key for GET /api/v1/calls/{id}, used to
+    # fill `outcome` in later when the webhook arrived without one (silent / hung-up calls).
+    edesy_conversation_id: str | None = None
     outcome: CallOutcome | None = None
 
     class Settings(TimestampedDocument.Settings):

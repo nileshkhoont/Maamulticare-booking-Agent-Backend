@@ -149,7 +149,14 @@ async def dispatch_due_calls_once() -> int:
                 variables=variables,
                 idempotency_key=idempotency_key,
             )
-            await schedule.update(Set({CallSchedule.edesy_call_id: result.call_id}))
+            await schedule.update(
+                Set(
+                    {
+                        CallSchedule.edesy_call_id: result.call_id,
+                        CallSchedule.edesy_conversation_id: result.conversation_id,
+                    }
+                )
+            )
             dispatched += 1
             logger.info(
                 "outbound_call_dispatched",
@@ -159,8 +166,8 @@ async def dispatch_due_calls_once() -> int:
             )
         except EdesyIntegrationError as exc:
             # Not placed at all: retried after a short gap while attempts are left, otherwise
-            # marked missed — see call_schedule_repository.retry_or_mark_missed.
-            new_status = await call_schedule_repository.retry_or_mark_missed(schedule)
+            # marked missed — see call_schedule_repository.retry_or_finalize.
+            new_status = await call_schedule_repository.retry_or_finalize(schedule)
             logger.error(
                 "outbound_call_dispatch_failed",
                 schedule_id=str(schedule.id),
