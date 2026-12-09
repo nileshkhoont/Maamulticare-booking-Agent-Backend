@@ -52,6 +52,14 @@ DISPOSITION_TO_OUTCOME: dict[str, CallOutcome] = {
     "DO_NOT_CALL": CallOutcome.do_not_call,
     "TRANSFERRED": CallOutcome.transferred,
     "CUSTOM": CallOutcome.other,
+    # The reminder agent's own dispositions (seen on real reminder calls up to 7 Dec 2026) — shown
+    # with the same labels as the old outcome values were converted to in the database.
+    "APPOINTMENT_CONFIRMED": CallOutcome.success,
+    "APPOINTMENT_RESCHEDULED": CallOutcome.success,
+    "APPOINTMENT_BOOKED": CallOutcome.success,
+    "CONFIRMATION_DECLINED": CallOutcome.not_interested,
+    "NO_ACTION": CallOutcome.no_decision,
+    "NO_ACTION_TAKEN": CallOutcome.no_decision,
 }
 
 # A CONNECTED outbound call whose Outcome shows nobody was actually reached -> the call status

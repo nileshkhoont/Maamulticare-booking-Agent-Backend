@@ -262,6 +262,9 @@ async def test_unknown_edesy_outcome_is_stored_as_other(client: AsyncClient, bus
         ("PARTIAL", "call_time_limit"),
         ("MAX_DURATION", "call_time_limit"),
         ("CUSTOM", "other"),
+        ("APPOINTMENT_CONFIRMED", "success"),
+        ("APPOINTMENT_RESCHEDULED", "success"),
+        ("CONFIRMATION_DECLINED", "not_interested"),
     ],
 )
 @pytest.mark.asyncio
