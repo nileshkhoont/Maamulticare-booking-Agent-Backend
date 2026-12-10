@@ -113,6 +113,14 @@ async def test_dispatch_places_due_call_with_expected_payload(edesy_agent, busin
         "phone_number": "+919800000001",
         "previous_appointment_status": "none",
         "previous_appointment_datetime_ist": "",
+        # identify_person-equivalent fields: the agent greets from these, no tool call at start
+        "has_active_appointment": "false",
+        "appointment_id": "",
+        "appointment_datetime": "",
+        "appointment_datetime_ist": "",
+        "last_past_appointment_datetime_ist": "",
+        "upcoming_appointments_count": "0",
+        "upcoming_appointments": "[]",
     }
 
     refreshed = await CallSchedule.get(schedule.id)
