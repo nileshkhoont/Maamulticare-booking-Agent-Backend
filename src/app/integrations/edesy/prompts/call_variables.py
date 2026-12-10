@@ -18,14 +18,13 @@ language models have no reliable notion of "today's date" mid-conversation, so d
 the prompt would be guesswork. This mirrors render_admin_instructions_context's approach of
 pre-rendering call-specific text server-side instead of asking the agent to derive it.
 
-These pre-call variables only ever describe ONE appointment — the one Step 0 opens with — because
-they are plain string substitution, computed before the call starts and before any tool has run.
-A person can have several upcoming appointments (see appointment_repository.list_upcoming_for_
-person); the full list, with real appointment_ids the agent can act on, is deliberately NOT sent
-here. It's fetched live via the identify_person tool call instead, so it can never go stale
-between when this call was scheduled and when it's actually answered, and so the agent has one
-single source of truth for "which appointments exist" and "which id is which" throughout the
-call, the same way Step 3C's cancellation flow already works.
+Since 2026-12-10 the main agent also gets the same identify_person-equivalent fields the web-enquiry
+agent already had (has_active_appointment, appointment_id, upcoming_appointments with real
+appointment_ids, ...). The agent prompt's Step 0 uses them on outbound calls instead of calling
+identify_person at the start, so the caller is greeted by name with no tool wait; inbound calls
+(no variables) still call identify_person. They're computed right before the call is placed, so
+they're seconds old when the call is answered — and reschedule/cancel tools re-check the real
+appointment on the backend anyway.
 """
 
 import json
@@ -62,11 +61,52 @@ def build_call_variables(
         previous_status = "none"
         previous_datetime_ist = ""
 
-    return {
+    variables = {
         "person_name": person.full_name or "",
         "phone_number": person.phone_number,
         "previous_appointment_status": previous_status,
         "previous_appointment_datetime_ist": previous_datetime_ist,
+    }
+    variables.update(_identify_person_variables(upcoming_appointments, last_expired_appointment))
+    return variables
+
+
+def _identify_person_variables(
+    upcoming_appointments: list[Appointment],
+    last_expired_appointment: Appointment | None,
+) -> dict[str, str]:
+    """The same fields the identify_person tool returns, as plain strings, so the agent can skip
+    that tool call at the start of an outbound call (both the main and the web-enquiry agent).
+    """
+    most_recently_booked = (
+        max(upcoming_appointments, key=lambda a: a.created_at) if upcoming_appointments else None
+    )
+    sorted_upcoming = sorted(upcoming_appointments, key=lambda a: a.appointment_datetime)
+    return {
+        "has_active_appointment": "true" if upcoming_appointments else "false",
+        "appointment_id": str(most_recently_booked.id) if most_recently_booked else "",
+        "appointment_datetime": (
+            most_recently_booked.appointment_datetime.isoformat() if most_recently_booked else ""
+        ),
+        "appointment_datetime_ist": (
+            format_ist_human(most_recently_booked.appointment_datetime) if most_recently_booked else ""
+        ),
+        "last_past_appointment_datetime_ist": (
+            format_ist_human(last_expired_appointment.appointment_datetime)
+            if not upcoming_appointments and last_expired_appointment is not None
+            else ""
+        ),
+        "upcoming_appointments_count": str(len(sorted_upcoming)),
+        "upcoming_appointments": json.dumps(
+            [
+                {
+                    "appointment_id": str(a.id),
+                    "appointment_datetime": a.appointment_datetime.isoformat(),
+                    "appointment_datetime_ist": format_ist_human(a.appointment_datetime),
+                }
+                for a in sorted_upcoming
+            ]
+        ),
     }
 
 
@@ -188,9 +228,7 @@ def build_web_enquiry_variables(enquiry: WebEnquiry | None) -> dict[str, str]:
             "web_enquiry_medical_conditions": _clean_text(enquiry.medical_conditions, 300),
             "web_enquiry_reports_available": enquiry.reports_available or "",
             "web_enquiry_red_flags": (
-                ", ".join(_RED_FLAG_LABELS.get(f, f) for f in enquiry.red_flags)
-                if enquiry.red_flags
-                else ""
+                ", ".join(_RED_FLAG_LABELS.get(f, f) for f in enquiry.red_flags) if enquiry.red_flags else ""
             ),
             "web_enquiry_preferred_date1": enquiry.preferred_date1 or "",
             "web_enquiry_preferred_date2": enquiry.preferred_date2 or "",
@@ -215,44 +253,13 @@ def build_web_enquiry_call_variables(
 ) -> dict[str, str]:
     """Full variable payload for the dedicated web-enquiry agent (no identify_person call needed).
 
-    Combines base call variables, identify_person-equivalent appointment fields, and all
+    Base call variables (which include the identify_person-equivalent appointment fields) plus all
     web_enquiry_* form fields. Uses enquiry.full_name as person_name when available.
     """
     variables = build_call_variables(person, upcoming_appointments, last_expired_appointment)
     if enquiry is not None and enquiry.full_name:
         variables["person_name"] = _clean_text(enquiry.full_name, 100)
 
-    most_recently_booked = max(upcoming_appointments, key=lambda a: a.created_at) if upcoming_appointments else None
-    sorted_upcoming = sorted(upcoming_appointments, key=lambda a: a.appointment_datetime)
-
-    variables.update(
-        {
-            "has_active_appointment": "true" if upcoming_appointments else "false",
-            "appointment_id": str(most_recently_booked.id) if most_recently_booked else "",
-            "appointment_datetime": (
-                most_recently_booked.appointment_datetime.isoformat() if most_recently_booked else ""
-            ),
-            "appointment_datetime_ist": (
-                format_ist_human(most_recently_booked.appointment_datetime) if most_recently_booked else ""
-            ),
-            "last_past_appointment_datetime_ist": (
-                format_ist_human(last_expired_appointment.appointment_datetime)
-                if not upcoming_appointments and last_expired_appointment is not None
-                else ""
-            ),
-            "upcoming_appointments_count": str(len(sorted_upcoming)),
-            "upcoming_appointments": json.dumps(
-                [
-                    {
-                        "appointment_id": str(a.id),
-                        "appointment_datetime": a.appointment_datetime.isoformat(),
-                        "appointment_datetime_ist": format_ist_human(a.appointment_datetime),
-                    }
-                    for a in sorted_upcoming
-                ]
-            ),
-        }
-    )
     variables.update(build_web_enquiry_variables(enquiry))
     return variables
 
