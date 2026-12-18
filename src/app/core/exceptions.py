@@ -61,9 +61,18 @@ class InvalidCredentialsError(AppError):
     default_message = "Invalid email or password"
 
 
-class EdesyIntegrationError(AppError):
+class SarvamIntegrationError(AppError):
     status_code = status.HTTP_502_BAD_GATEWAY
     default_message = "Voice agent API request failed"
+
+
+class SarvamPlacementUncertainError(SarvamIntegrationError):
+    """A call-placement request whose result is unknown (timed out after it was sent, or a server
+    error): Sarvam may have placed the call anyway. Never retried automatically (it could ring the
+    patient twice) — the call's own webhook, or the stuck-call sweep, settles it instead.
+    """
+
+    default_message = "Voice agent API did not confirm the call placement"
 
 
 class GoogleCalendarIntegrationError(AppError):

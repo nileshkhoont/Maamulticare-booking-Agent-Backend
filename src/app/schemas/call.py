@@ -3,7 +3,7 @@ from typing import Any
 
 from pydantic import BaseModel
 
-from app.core.constants import CallOutcome, CallStatus, CallType, Direction
+from app.core.constants import CallOutcome, CallStatus, CallType, Direction, VoiceProvider
 
 
 class CallOut(BaseModel):
@@ -21,8 +21,11 @@ class CallOut(BaseModel):
     duration_seconds: int | None = None
     transcript: str | None = None
     transcript_summary: str | None = None
+    # Old (Edesy) calls only — Sarvam calls are played through GET /calls/{id}/recording.
     recording_url: str | None = None
-    edesy_call_id: str | None = None
+    provider: VoiceProvider | None = None
+    provider_call_id: str | None = None
+    provider_conversation_id: str | None = None
     outcome: CallOutcome | None = None
     created_at: datetime
 
@@ -51,7 +54,7 @@ class DashboardStats(BaseModel):
 
 class ToolResponse(BaseModel):
     """Generic envelope every agent_tools endpoint returns — kept deliberately simple/flat since
-    the Edesy agent reads this mid-conversation, not an admin UI.
+    the voice agent reads this mid-conversation, not an admin UI.
     """
 
     success: bool

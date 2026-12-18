@@ -6,7 +6,7 @@ design) only by the webhook receiver in api/v1/endpoints/webhooks.py.
 
 Auth is a plain static bearer token (a System User's permanent access token, generated once in
 Meta Business Manager) — unlike Google Calendar's service-account JWT flow, there's no token
-refresh to manage here, so this mirrors EdesyClient's simpler auth shape, not GoogleCalendarClient's.
+refresh to manage here, so this mirrors SarvamClient's simpler auth shape, not GoogleCalendarClient's.
 """
 
 import asyncio

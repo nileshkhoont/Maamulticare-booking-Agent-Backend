@@ -6,9 +6,9 @@ push channel subscriptions.
 
 Credential loading and OAuth2 JWT-bearer token refresh is delegated to google-auth
 (service_account.Credentials + .refresh()) rather than hand-rolled — RSA-SHA256 signing and token
-lifecycle are security-sensitive surface area a maintained library should own, unlike Edesy's
-plain static-bearer-token auth which never needed us to generate or sign anything ourselves. The
-actual REST calls are still plain httpx, exactly like EdesyClient.
+lifecycle are security-sensitive surface area a maintained library should own, unlike the voice
+platform's plain static API-key auth which never needs us to generate or sign anything ourselves.
+The actual REST calls are still plain httpx, exactly like SarvamClient.
 """
 
 import asyncio

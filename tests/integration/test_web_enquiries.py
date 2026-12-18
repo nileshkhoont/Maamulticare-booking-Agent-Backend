@@ -4,14 +4,13 @@ import json
 import time
 import uuid
 from datetime import UTC, datetime, timedelta
-from unittest.mock import AsyncMock, patch
 
 import pytest
 from httpx import AsyncClient
+from tests.sarvam_helpers import outbound_payload, post_outbound_webhook
 
 from app.core.config import settings
 from app.core.web_enquiry_auth import compute_signature
-from app.integrations.edesy.schemas import EdesyPlaceCallResponse
 from app.models.appointment import Appointment
 from app.models.call_schedule import CallSchedule
 from app.models.person import Person
@@ -20,7 +19,6 @@ from app.workers.tasks.outbound_call_task import dispatch_due_calls_once
 
 SECRET = "s" * 48
 URL = "/api/v1/public/web-enquiries"
-PLACE_CALL = "app.workers.tasks.outbound_call_task.edesy_client.place_call"
 TOOL_HEADERS = {"X-Tool-Secret": settings.agent_tool_secret}
 
 
@@ -306,9 +304,7 @@ async def test_per_ip_hourly_limit_without_storing_the_ip(client: AsyncClient, m
 
 
 @pytest.mark.asyncio
-async def test_dispatch_sends_web_enquiry_variables(client: AsyncClient, monkeypatch):
-    monkeypatch.setattr(settings, "edesy_agent_id", "agent-main")
-    monkeypatch.setattr(settings, "edesy_web_enquiry_agent_id", "agent-web-test")
+async def test_dispatch_sends_web_enquiry_variables(client: AsyncClient, fake_sarvam):
     await _post(
         client,
         _body(
@@ -321,12 +317,12 @@ async def test_dispatch_sends_web_enquiry_variables(client: AsyncClient, monkeyp
     schedule = await CallSchedule.find_one()
     await schedule.set({CallSchedule.scheduled_at: datetime.now(UTC) - timedelta(seconds=1)})
 
-    place_call = AsyncMock(return_value=EdesyPlaceCallResponse(call_id="sid-web-1"))
-    with patch(PLACE_CALL, place_call):
-        assert await dispatch_due_calls_once() == 1
+    assert await dispatch_due_calls_once() == 1
 
-    assert place_call.call_args.kwargs["agent_id"] == "agent-web-test"
-    variables = place_call.call_args.kwargs["variables"]
+    placed = fake_sarvam.placed[-1]
+    assert placed.app_id == "web-app"
+    variables = placed.agent_variables
+    assert variables["call_ref"] == str(schedule.id)
     assert variables["web_enquiry_topic"] == "Knee pain"
     assert variables["web_enquiry_form"] == "appointment request"
     assert variables["web_enquiry_form_type"] == "contact"
@@ -344,27 +340,23 @@ async def test_dispatch_sends_web_enquiry_variables(client: AsyncClient, monkeyp
 
 
 @pytest.mark.asyncio
-async def test_web_enquiry_call_skipped_when_web_agent_id_unset(client: AsyncClient, monkeypatch):
-    """Web enquiry calls must NOT fall back to EDESY_AGENT_ID when EDESY_WEB_ENQUIRY_AGENT_ID is unset."""
-    monkeypatch.setattr(settings, "edesy_agent_id", "agent-main")
-    monkeypatch.setattr(settings, "edesy_web_enquiry_agent_id", None)
+async def test_web_enquiry_call_skipped_when_web_agent_id_unset(client: AsyncClient, fake_sarvam, monkeypatch):
+    """Web enquiry calls must NOT fall back to the main agent when SARVAM_WEB_ENQUIRY_APP_ID is unset."""
+    monkeypatch.setattr(settings, "sarvam_web_enquiry_app_id", None)
     await _post(client, _body(topic="Knee pain"))
     schedule = await CallSchedule.find_one()
     await schedule.set({CallSchedule.scheduled_at: datetime.now(UTC) - timedelta(seconds=1)})
 
-    place_call = AsyncMock(return_value=EdesyPlaceCallResponse(call_id="sid-never"))
-    with patch(PLACE_CALL, place_call):
-        assert await dispatch_due_calls_once() == 0
+    assert await dispatch_due_calls_once() == 0
 
-    place_call.assert_not_awaited()
+    assert fake_sarvam.placed == []
     assert (await CallSchedule.get(schedule.id)).status == "pending"
 
 
 @pytest.mark.asyncio
 async def test_web_enquiry_variables_use_enquiry_name_and_appointment_context(
-    client: AsyncClient, monkeypatch
+    client: AsyncClient, fake_sarvam
 ):
-    monkeypatch.setattr(settings, "edesy_web_enquiry_agent_id", "agent-web-test")
     person = Person(full_name="Old Name", phone_number="+919876543210")
     await person.insert()
     upcoming_dt = datetime.now(UTC) + timedelta(days=2)
@@ -395,11 +387,9 @@ async def test_web_enquiry_variables_use_enquiry_name_and_appointment_context(
     schedule = await CallSchedule.find_one()
     await schedule.set({CallSchedule.scheduled_at: datetime.now(UTC) - timedelta(seconds=1)})
 
-    place_call = AsyncMock(return_value=EdesyPlaceCallResponse(call_id="sid-web-ctx"))
-    with patch(PLACE_CALL, place_call):
-        assert await dispatch_due_calls_once() == 1
+    assert await dispatch_due_calls_once() == 1
 
-    variables = place_call.call_args.kwargs["variables"]
+    variables = fake_sarvam.placed[-1].agent_variables
     assert variables["person_name"] == "New Web Name"
     assert variables["has_active_appointment"] == "true"
     assert variables["appointment_id"] == str(apt.id)
@@ -416,10 +406,9 @@ async def test_web_enquiry_variables_use_enquiry_name_and_appointment_context(
 
 
 @pytest.mark.asyncio
-async def test_non_web_calls_send_no_web_intro(client: AsyncClient, monkeypatch):
-    """Admin-scheduled calls must keep their exact variables, so the prompt's {web_enquiry_intro}
-    falls back to Edesy's empty default and Turn 1 stays unchanged."""
-    monkeypatch.setattr(settings, "edesy_agent_id", "agent-test")
+async def test_non_web_calls_send_no_web_intro(client: AsyncClient, fake_sarvam):
+    """Admin-scheduled calls go to the main agent with their exact variables — no web_enquiry_*
+    variables, so Turn 1 stays unchanged."""
     person = Person(full_name="Asha", phone_number="+919800000009")
     await person.insert()
     await CallSchedule(
@@ -429,22 +418,18 @@ async def test_non_web_calls_send_no_web_intro(client: AsyncClient, monkeypatch)
         requested_by="admin",
         status="pending",
     ).insert()
-    place_call = AsyncMock(return_value=EdesyPlaceCallResponse(call_id="sid-admin-1"))
-    with patch(PLACE_CALL, place_call):
-        await dispatch_due_calls_once()
-    assert not any(k.startswith("web_enquiry") for k in place_call.call_args.kwargs["variables"])
+    await dispatch_due_calls_once()
+    assert fake_sarvam.placed[-1].app_id == "main-app"
+    assert not any(k.startswith("web_enquiry") for k in fake_sarvam.placed[-1].agent_variables)
 
 
 @pytest.mark.asyncio
-async def test_general_enquiry_topic_is_left_empty(client: AsyncClient, monkeypatch):
-    monkeypatch.setattr(settings, "edesy_web_enquiry_agent_id", "agent-web-test")
+async def test_general_enquiry_topic_is_left_empty(client: AsyncClient, fake_sarvam):
     await _post(client, _body(topic="General enquiry"))
     schedule = await CallSchedule.find_one()
     await schedule.set({CallSchedule.scheduled_at: datetime.now(UTC) - timedelta(seconds=1)})
-    place_call = AsyncMock(return_value=EdesyPlaceCallResponse(call_id="sid-web-2"))
-    with patch(PLACE_CALL, place_call):
-        await dispatch_due_calls_once()
-    variables = place_call.call_args.kwargs["variables"]
+    await dispatch_due_calls_once()
+    variables = fake_sarvam.placed[-1].agent_variables
     assert variables["web_enquiry_topic"] == ""
     assert variables["web_enquiry_intro"] == "Tame amaari website par request mokli hati."
 
@@ -453,7 +438,7 @@ async def test_general_enquiry_topic_is_left_empty(client: AsyncClient, monkeypa
 async def test_booking_during_web_call_is_marked_web(client: AsyncClient, business_config):
     await _post(client, _body())
     schedule = await CallSchedule.find_one()
-    await schedule.set({CallSchedule.edesy_call_id: "sid-web-book"})
+    await schedule.set({CallSchedule.provider: "sarvam", CallSchedule.provider_call_id: "attempt-web-book"})
 
     now = datetime.now(UTC)
     monday = (now + timedelta(days=(0 - now.weekday()) % 7 or 7)).replace(
@@ -464,7 +449,7 @@ async def test_booking_during_web_call_is_marked_web(client: AsyncClient, busine
         json={
             "phone_number": "+919876543210",
             "requested_datetime": monday.isoformat(),
-            "edesy_call_id": "sid-web-book",
+            "call_ref": str(schedule.id),
         },
         headers=TOOL_HEADERS,
     )
@@ -477,25 +462,23 @@ async def test_booking_during_web_call_is_marked_web(client: AsyncClient, busine
 async def test_call_ended_webhook_marks_call_as_web(client: AsyncClient):
     await _post(client, _body())
     schedule = await CallSchedule.find_one()
-    await schedule.set({CallSchedule.edesy_call_id: "sid-web-end", CallSchedule.status: "in_progress"})
+    await schedule.set(
+        {
+            CallSchedule.provider: "sarvam",
+            CallSchedule.provider_call_id: "attempt-web-end",
+            CallSchedule.status: "in_progress",
+        }
+    )
 
-    payload = {
-        "event": "call.ended",
-        "timestamp": datetime.now(UTC).isoformat(),
-        "call": {"callSid": "sid-web-end", "direction": "outbound", "from": "+919876543210", "duration": 60},
-        "outcome": {"status": "completed", "disposition": "CALLBACK", "endReason": "USER_REQUEST"},
-        "transcript": [{"speaker": "agent", "text": "Hello!"}],
-    }
-    response = await client.post(
-        "/api/v1/webhooks/edesy",
-        content=json.dumps(payload).encode(),
-        headers={"Content-Type": "application/json", "Authorization": f"Bearer {settings.edesy_webhook_secret}"},
+    response = await post_outbound_webhook(
+        client,
+        outbound_payload("attempt-web-end", str(schedule.id), disposition="CALLBACK_SCHEDULED", app_id="web-app"),
     )
     assert response.status_code == 200
 
     from app.models.call import Call
 
-    call = await Call.find_one(Call.edesy_call_id == "sid-web-end")
+    call = await Call.find_one(Call.provider_call_id == "attempt-web-end")
     assert call.call_type == "outbound_web_enquiry"
 
 

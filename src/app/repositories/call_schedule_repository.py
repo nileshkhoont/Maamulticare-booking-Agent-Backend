@@ -4,7 +4,7 @@ from beanie import PydanticObjectId, UpdateResponse
 from beanie.operators import Set
 
 from app.core.config import settings
-from app.core.constants import CallPurpose, CallScheduleStatus
+from app.core.constants import CallPurpose, CallScheduleStatus, VoiceProvider
 from app.models.call_schedule import CallSchedule
 from app.schemas.common import PageParams
 
@@ -25,16 +25,6 @@ class CallScheduleRepository:
         if schedule is None or schedule.is_deleted:
             return None
         return schedule
-
-    async def get_by_edesy_call_id(self, edesy_call_id: str) -> CallSchedule | None:
-        """Correlates an incoming call.ended webhook (call.callSid) back to the call_schedules
-        row that dispatched it — edesy_call_id is set on the schedule at dispatch time
-        (workers/tasks/outbound_call_task.py), independently of whether a `calls` document for it
-        exists yet.
-        """
-        return await CallSchedule.find_one(
-            CallSchedule.edesy_call_id == edesy_call_id, CallSchedule.is_deleted == False  # noqa: E712
-        )
 
     async def list_due(
         self,
@@ -160,18 +150,17 @@ class CallScheduleRepository:
         schedule: CallSchedule,
         final_status: CallScheduleStatus = CallScheduleStatus.missed,
     ) -> CallScheduleStatus | None:
-        """Called when an attempt did not reach the person: it never connected (Edesy status
-        not_connected/failed, Edesy refused to place it, or no result arrived in time), or it
-        connected but nobody was reached (silent pick-up, voicemail, line busy ... — see
-        call_service.handle_call_ended). For AUTO_RETRY_PURPOSES with attempts left, the SAME row
+        """Called when an attempt did not reach the person: it never connected (no answer, line
+        busy, failed, Sarvam refused to place it, or no result arrived in time), or it connected
+        but nobody was reached (silent pick-up, voicemail ... — see services/sarvam_call_service.py). For AUTO_RETRY_PURPOSES with attempts left, the SAME row
         goes back to pending, due again after the retry gap, with attempt_number + 1 — the admin
         keeps seeing one row. Otherwise the row becomes `final_status`: missed (never connected)
         or no_response (connected, nobody reached).
 
         One conditional write, matched on the row still being in_progress AT THIS attempt_number:
         a duplicate/late webhook, or the stuck sweep racing the webhook, can never count the same
-        failed attempt twice or overwrite a result already saved. edesy_call_id is kept until the
-        next dispatch overwrites it, so a late webhook for this attempt still links its call record.
+        failed attempt twice or overwrite a result already saved. A late webhook for this attempt
+        still gets its call record (it carries its own schedule id and attempt number).
         Returns the status written, or None if the row had already moved on (nothing changed).
         """
         can_retry = (
@@ -205,18 +194,40 @@ class CallScheduleRepository:
         )
         return result.modified_count == 1
 
-    @staticmethod
-    def _find_in_progress_attempt(schedule: CallSchedule):
-        # A row stored without attempt_number at all is attempt 1 (the model's default).
-        attempt_match = (
-            {"attempt_number": {"$in": [1, None]}}
-            if schedule.attempt_number == 1
-            else {"attempt_number": schedule.attempt_number}
+    async def set_provider_ids(
+        self,
+        schedule_id: PydanticObjectId,
+        attempt_number: int,
+        provider_call_id: str,
+        provider_conversation_id: str | None,
+    ) -> None:
+        """Stores Sarvam's ids for an attempt — only while the row is still on THAT attempt, so a
+        late webhook never overwrites the ids of a newer retry."""
+        values: dict = {
+            CallSchedule.provider: VoiceProvider.sarvam,
+            CallSchedule.provider_call_id: provider_call_id,
+        }
+        if provider_conversation_id:
+            values[CallSchedule.provider_conversation_id] = provider_conversation_id
+        await CallSchedule.find_one(CallSchedule.id == schedule_id, self._attempt_match(attempt_number)).update(
+            Set(values)
         )
+
+    @staticmethod
+    def _attempt_match(attempt_number: int) -> dict:
+        # A row stored without attempt_number at all is attempt 1 (the model's default).
+        return (
+            {"attempt_number": {"$in": [1, None]}}
+            if attempt_number == 1
+            else {"attempt_number": attempt_number}
+        )
+
+    @classmethod
+    def _find_in_progress_attempt(cls, schedule: CallSchedule):
         return CallSchedule.find_one(
             CallSchedule.id == schedule.id,
             CallSchedule.status == CallScheduleStatus.in_progress,
-            attempt_match,
+            cls._attempt_match(schedule.attempt_number),
         )
 
     async def list_filtered(

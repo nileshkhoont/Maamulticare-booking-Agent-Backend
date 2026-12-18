@@ -16,9 +16,9 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from beanie.operators import Set
 from httpx import AsyncClient
+from tests.sarvam_helpers import outbound_payload, post_outbound_webhook, webhook_for_placed
 
 from app.core.config import settings
-from app.integrations.edesy.schemas import EdesyPlaceCallResponse
 from app.integrations.google_calendar.schemas import GoogleCalendarEvent
 from app.integrations.whatsapp.schemas import WhatsAppSendResult
 from app.models.appointment import Appointment
@@ -33,16 +33,11 @@ from app.workers.tasks.whatsapp_push_task import push_pending_whatsapp_notificat
 from app.workers.tasks.whatsapp_reconciliation_task import reconcile_whatsapp_notifications_once
 
 TOOL_HEADERS = {"X-Tool-Secret": settings.agent_tool_secret}
-PLACE_CALL = "app.workers.tasks.outbound_call_task.edesy_client.place_call"
+PLACE_CALL = "app.workers.tasks.outbound_call_task.sarvam_client.place_outbound_call"
 SEND = "app.services.whatsapp_notification_service.whatsapp_client.send_template_message"
 CREATE_EVENT = "app.services.google_calendar_sync_service.google_calendar_client.create_event"
 DELETE_EVENT = "app.services.google_calendar_sync_service.google_calendar_client.delete_event"
 LONG_AGO = timedelta(hours=2)
-
-
-@pytest.fixture
-def edesy_agent(monkeypatch):
-    monkeypatch.setattr(settings, "edesy_agent_id", "agent-test")
 
 
 def _next_weekday_at(weekday: int, hour: int, minute: int = 0) -> datetime:
@@ -96,13 +91,12 @@ async def _set_schedule_status(schedule_id, status: str) -> None:
 
 
 @pytest.mark.asyncio
-async def test_1a_live_call_scheduled_long_ago_is_not_swept_as_missed(edesy_agent, business_config):
+async def test_1a_live_call_scheduled_long_ago_is_not_swept_as_missed(fake_sarvam, business_config):
     person = await _person("+919811000001")
     long_ago = datetime.now(UTC) - LONG_AGO
     schedule = await _schedule(person, created_at=long_ago, updated_at=long_ago)
 
-    with patch(PLACE_CALL, AsyncMock(return_value=EdesyPlaceCallResponse(call_id="sid-live"))):
-        await dispatch_due_calls_once()
+    await dispatch_due_calls_once()
 
     assert await sweep_stuck_schedules_once() == 0
     assert (await CallSchedule.get(schedule.id)).status == "in_progress"
@@ -220,43 +214,41 @@ async def test_1b_whatsapp_row_sending_for_too_long_is_reset(business_config):
 
 
 @pytest.mark.asyncio
-async def test_3a_same_due_call_is_never_placed_twice(edesy_agent, business_config):
+async def test_3a_same_due_call_is_never_placed_twice(fake_sarvam, business_config):
     person = await _person("+919811000020")
     schedule = await _schedule(person)
     stale_snapshot = await CallSchedule.get(schedule.id)  # what an overlapping tick would have read
 
-    place_call = AsyncMock(return_value=EdesyPlaceCallResponse(call_id="sid-once"))
-    with patch(PLACE_CALL, place_call):
+    await dispatch_due_calls_once()
+    with patch(
+        "app.workers.tasks.outbound_call_task.call_schedule_repository.list_due",
+        AsyncMock(return_value=[stale_snapshot]),
+    ):
         await dispatch_due_calls_once()
-        with patch(
-            "app.workers.tasks.outbound_call_task.call_schedule_repository.list_due",
-            AsyncMock(return_value=[stale_snapshot]),
-        ):
-            await dispatch_due_calls_once()
 
-    assert place_call.await_count == 1
+    assert len(fake_sarvam.placed) == 1
 
 
 @pytest.mark.asyncio
-async def test_3b_dispatch_does_not_overwrite_a_fast_webhook_result(edesy_agent, business_config):
-    """DEFENSIVE, not a reproduced real-world bug: the real call.ended webhook finds its schedule
-    by edesy_call_id, which is only stored by this very write, so in practice nothing else can
-    complete the row before it. This pins that dispatch's post-call write touches edesy_call_id
-    only and can never overwrite a status some other writer set in the meantime.
+async def test_3b_dispatch_does_not_overwrite_a_fast_webhook_result(client: AsyncClient, business_config):
+    """Sarvam's webhook finds its schedule by the id in its own URL, so it can land before
+    dispatch's post-call write. That write sets provider_call_id only and must never overwrite the
+    status or the interaction id the webhook already saved.
     """
     person = await _person("+919811000021")
     schedule = await _schedule(person)
 
     async def place_call_then_webhook_lands(**kwargs):
-        await _set_schedule_status(schedule.id, "completed")
-        return EdesyPlaceCallResponse(call_id="sid-fast")
+        await post_outbound_webhook(client, outbound_payload("attempt-fast", str(schedule.id)))
+        return "attempt-fast"
 
     with patch(PLACE_CALL, AsyncMock(side_effect=place_call_then_webhook_lands)):
         await dispatch_due_calls_once()
 
     refreshed = await CallSchedule.get(schedule.id)
     assert refreshed.status == "completed"
-    assert refreshed.edesy_call_id == "sid-fast"
+    assert refreshed.provider_call_id == "attempt-fast"
+    assert refreshed.provider_conversation_id == "20261215/attempt-fast"
 
 
 @pytest.mark.asyncio
@@ -534,41 +526,25 @@ async def test_6b_calendar_409_on_create_adopts_the_existing_event(business_conf
 # --- End-to-end races with REAL concurrency / the REAL webhook (no stale-snapshot shortcuts) ---
 
 
-async def _post_call_ended(client: AsyncClient, call_sid: str, phone: str) -> None:
-    import json
-
-    payload = {
-        "event": "call.ended",
-        "timestamp": datetime.now(UTC).isoformat(),
-        "call": {"callSid": call_sid, "direction": "outbound", "from": phone, "duration": 60},
-        "outcome": {"status": "completed", "disposition": "APPOINTMENT_BOOKED", "endReason": "USER_REQUEST"},
-        "transcript": [{"speaker": "agent", "text": "Hello!"}],
-    }
-    response = await client.post(
-        "/api/v1/webhooks/edesy",
-        content=json.dumps(payload).encode(),
-        headers={"Content-Type": "application/json", "Authorization": f"Bearer {settings.edesy_webhook_secret}"},
-    )
-    assert response.status_code == 200
-
-
 @pytest.mark.asyncio
 async def test_bug2_sweep_does_not_overwrite_the_real_webhooks_completed_result(client: AsyncClient, business_config):
-    """The sweep reads a long-stuck in_progress row, then the REAL call.ended webhook completes it,
+    """The sweep reads a long-stuck in_progress row, then the REAL Sarvam webhook completes it,
     then the sweep writes. The webhook's result must survive."""
     person = await _person("+919811000050")
     long_ago = datetime.now(UTC) - LONG_AGO
     schedule = await _schedule(
         person,
         status="in_progress",
-        edesy_call_id="sid-late-webhook",
+        provider="sarvam",
+        provider_call_id="attempt-late-webhook",
         created_at=long_ago,
         updated_at=long_ago,
         dispatched_at=long_ago,
     )
     stale_read_by_sweep = await CallSchedule.get(schedule.id)
 
-    await _post_call_ended(client, "sid-late-webhook", person.phone_number)
+    response = await post_outbound_webhook(client, outbound_payload("attempt-late-webhook", str(schedule.id)))
+    assert response.status_code == 200
     assert (await CallSchedule.get(schedule.id)).status == "completed"
 
     with patch(
@@ -581,8 +557,8 @@ async def test_bug2_sweep_does_not_overwrite_the_real_webhooks_completed_result(
 
 
 @pytest.mark.asyncio
-async def test_bug3_two_overlapping_dispatch_runs_call_each_patient_once(edesy_agent, business_config):
-    """Two dispatch runs genuinely in flight at the same time (Edesy slow to answer), two calls due."""
+async def test_bug3_two_overlapping_dispatch_runs_call_each_patient_once(business_config):
+    """Two dispatch runs genuinely in flight at the same time (Sarvam slow to answer), two calls due."""
     import asyncio
 
     first = await _schedule(await _person("+919811000051"))
@@ -590,9 +566,9 @@ async def test_bug3_two_overlapping_dispatch_runs_call_each_patient_once(edesy_a
     placed: list[str] = []
 
     async def slow_place_call(**kwargs):
-        placed.append(kwargs["idempotency_key"])
+        placed.append(kwargs["webhook_metadata"]["call_schedule_id"])
         await asyncio.sleep(0.05)
-        return EdesyPlaceCallResponse(call_id=f"sid-{len(placed)}")
+        return f"attempt-{len(placed)}"
 
     with patch(PLACE_CALL, AsyncMock(side_effect=slow_place_call)):
         await asyncio.gather(dispatch_due_calls_once(), dispatch_due_calls_once())
@@ -777,7 +753,11 @@ async def test_cancel_schedule_refused_once_the_call_is_being_placed(
 ):
     person = await _person("+919811000070")
     schedule = await _schedule(
-        person, status="in_progress", edesy_call_id="sid-ringing", dispatched_at=datetime.now(UTC)
+        person,
+        status="in_progress",
+        provider="sarvam",
+        provider_call_id="attempt-ringing",
+        dispatched_at=datetime.now(UTC),
     )
 
     response = await client.post(f"/api/v1/call-schedules/{schedule.id}/cancel", headers=auth_headers)
@@ -786,7 +766,7 @@ async def test_cancel_schedule_refused_once_the_call_is_being_placed(
     assert response.json() == {"detail": "This call has already started and can no longer be cancelled"}
     refreshed = await CallSchedule.get(schedule.id)
     assert refreshed.status == "in_progress"
-    assert refreshed.edesy_call_id == "sid-ringing"
+    assert refreshed.provider_call_id == "attempt-ringing"
 
 
 @pytest.mark.asyncio
@@ -796,7 +776,7 @@ async def test_cancel_schedule_from_a_stale_page_does_not_rewrite_a_finished_cal
     from app.models.audit_log import AuditLog
 
     person = await _person("+919811000071")
-    schedule = await _schedule(person, status="completed", edesy_call_id="sid-done")
+    schedule = await _schedule(person, status="completed", provider="sarvam", provider_call_id="attempt-done")
 
     response = await client.post(f"/api/v1/call-schedules/{schedule.id}/cancel", headers=auth_headers)
 
@@ -808,19 +788,19 @@ async def test_cancel_schedule_from_a_stale_page_does_not_rewrite_a_finished_cal
 
 @pytest.mark.asyncio
 async def test_cancel_racing_with_dispatch_keeps_the_call_linked_as_outbound(
-    client: AsyncClient, auth_headers: dict, edesy_agent, business_config
+    client: AsyncClient, auth_headers: dict, fake_sarvam, business_config
 ):
     """The admin's cancel reads the row while it's still pending; dispatch then claims it and places
     the call; then the cancel writes. The cancel must lose (the phone is already ringing), and must
-    not erase the call id — otherwise the webhook can't link the call and records it as inbound."""
+    not erase the call id — the call must still be recorded as this schedule's outbound call."""
     from app.models.call import Call
 
     person = await _person("+919811000072")
     schedule = await _schedule(person)
     read_by_cancel_while_pending = await CallSchedule.get(schedule.id)
 
-    with patch(PLACE_CALL, AsyncMock(return_value=EdesyPlaceCallResponse(call_id="sid-race"))):
-        await dispatch_due_calls_once()
+    await dispatch_due_calls_once()
+    placed = fake_sarvam.placed[-1]
 
     with patch(
         "app.services.call_schedule_service.call_schedule_repository.get_by_id",
@@ -831,10 +811,10 @@ async def test_cancel_racing_with_dispatch_keeps_the_call_linked_as_outbound(
 
     refreshed = await CallSchedule.get(schedule.id)
     assert refreshed.status == "in_progress"
-    assert refreshed.edesy_call_id == "sid-race"
+    assert refreshed.provider_call_id == placed.attempt_id
 
-    await _post_call_ended(client, "sid-race", person.phone_number)
-    call = await Call.find_one(Call.edesy_call_id == "sid-race")
+    await webhook_for_placed(client, placed)
+    call = await Call.find_one(Call.provider_call_id == placed.attempt_id)
     assert call.call_type == "outbound_admin_scheduled"
     assert call.call_schedule_id == str(schedule.id)
     assert (await CallSchedule.get(schedule.id)).status == "completed"

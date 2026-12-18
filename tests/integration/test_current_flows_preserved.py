@@ -2,21 +2,21 @@
 fixes (fix/queue-and-appointment-reliability) can be proven not to change any of them. Every test
 in this file was run against the pre-fix code first and passed there, unchanged.
 
-Covers: outbound dispatch -> Edesy -> call.ended webhook, the stuck-schedule sweep's legacy
+Covers: outbound dispatch -> Sarvam -> outbound webhook, the stuck-schedule sweep's legacy
 behaviour, the agent's book -> reschedule -> cancel flow, and the WhatsApp + Google Calendar
 notification lifecycles.
 """
 
-import json
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, patch
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from httpx import AsyncClient
+from tests.sarvam_helpers import webhook_for_placed
 
 from app.core.config import settings
-from app.core.exceptions import EdesyIntegrationError
-from app.integrations.edesy.schemas import EdesyPlaceCallResponse
+from app.core.exceptions import SarvamIntegrationError
 from app.integrations.google_calendar.schemas import GoogleCalendarEvent
 from app.integrations.whatsapp.schemas import WhatsAppSendResult
 from app.models.appointment import Appointment
@@ -30,15 +30,9 @@ from app.workers.tasks.outbound_call_task import dispatch_due_calls_once
 from app.workers.tasks.whatsapp_push_task import push_pending_whatsapp_notifications_once
 
 TOOL_HEADERS = {"X-Tool-Secret": settings.agent_tool_secret}
-PLACE_CALL = "app.workers.tasks.outbound_call_task.edesy_client.place_call"
 SEND = "app.services.whatsapp_notification_service.whatsapp_client.send_template_message"
 CREATE_EVENT = "app.services.google_calendar_sync_service.google_calendar_client.create_event"
 DELETE_EVENT = "app.services.google_calendar_sync_service.google_calendar_client.delete_event"
-
-
-@pytest.fixture
-def edesy_agent(monkeypatch):
-    monkeypatch.setattr(settings, "edesy_agent_id", "agent-test")
 
 
 def _next_weekday_at(weekday: int, hour: int, minute: int = 0) -> datetime:
@@ -68,47 +62,29 @@ async def _due_schedule(person: Person, **overrides) -> CallSchedule:
     return schedule
 
 
-async def _post_edesy_webhook(client: AsyncClient, call_sid: str, phone: str, status: str, disposition):
-    payload = {
-        "event": "call.ended",
-        "timestamp": datetime.now(UTC).isoformat(),
-        "call": {"callSid": call_sid, "direction": "outbound", "from": phone, "duration": 60},
-        "outcome": {"status": status, "disposition": disposition, "endReason": "USER_REQUEST"},
-        "transcript": [{"speaker": "agent", "text": "Hello!"}],
-    }
-    return await client.post(
-        "/api/v1/webhooks/edesy",
-        content=json.dumps(payload).encode(),
-        headers={"Content-Type": "application/json", "Authorization": f"Bearer {settings.edesy_webhook_secret}"},
-    )
-
-
 # --- Outbound call queue -------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_dispatch_places_due_call_with_expected_payload(edesy_agent, business_config):
+async def test_dispatch_places_due_call_with_expected_payload(fake_sarvam, business_config):
     person = await _person("+919800000001", "Asha")
     schedule = await _due_schedule(person)
 
-    place_call = AsyncMock(return_value=EdesyPlaceCallResponse(call_id="sid-dispatch-1"))
-    with patch(PLACE_CALL, place_call):
-        dispatched = await dispatch_due_calls_once()
+    dispatched = await dispatch_due_calls_once()
 
     assert dispatched == 1
-    place_call.assert_awaited_once()
-    kwargs = place_call.call_args.kwargs
-    assert kwargs["agent_id"] == "agent-test"
-    assert kwargs["phone_number"] == "+919800000001"
-    assert kwargs["from_number"] == settings.edesy_from_number
-    assert kwargs["idempotency_key"] == str(schedule.id)
-    assert kwargs["context"] == {
-        "call_schedule_id": str(schedule.id),
-        "person_id": str(person.id),
-        "appointment_id": None,
-        "admin_instructions": "Admin instructions for this call: Remind about fasting",
-    }
-    assert kwargs["variables"] == {
+    assert len(fake_sarvam.placed) == 1
+    placed = fake_sarvam.placed[0]
+    assert placed.app_id == "main-app"
+    assert placed.app_version == 3
+    assert placed.phone_number == "+919800000001"
+    assert placed.webhook_metadata == {"call_schedule_id": str(schedule.id), "attempt_number": 1}
+    url = urlsplit(placed.webhook_url)
+    assert url.path == "/api/v1/webhooks/sarvam/outbound"
+    assert parse_qs(url.query)["s"] == [str(schedule.id)]
+    # Admin instructions have no Sarvam per-call field (no agent declares that variable), so they
+    # are not sent — see sarvam/variables.py.
+    assert placed.agent_variables == {
         "person_name": "Asha",
         "phone_number": "+919800000001",
         "previous_appointment_status": "none",
@@ -116,74 +92,73 @@ async def test_dispatch_places_due_call_with_expected_payload(edesy_agent, busin
         # identify_person-equivalent fields: the agent greets from these, no tool call at start
         "has_active_appointment": "false",
         "appointment_id": "",
-        "appointment_datetime": "",
         "appointment_datetime_ist": "",
         "last_past_appointment_datetime_ist": "",
-        "upcoming_appointments_count": "0",
         "upcoming_appointments": "[]",
+        "call_ref": str(schedule.id),
     }
+    # Only the web-enquiry agent declares these; Sarvam refuses (422) a call that sends a variable
+    # the main agent doesn't declare.
+    assert "appointment_datetime" not in placed.agent_variables
+    assert "upcoming_appointments_count" not in placed.agent_variables
 
     refreshed = await CallSchedule.get(schedule.id)
     assert refreshed.status == "in_progress"
-    assert refreshed.edesy_call_id == "sid-dispatch-1"
+    assert refreshed.provider == "sarvam"
+    assert refreshed.provider_call_id == placed.attempt_id
 
 
 @pytest.mark.asyncio
-async def test_dispatch_skips_schedules_not_yet_due(edesy_agent, business_config):
+async def test_dispatch_skips_schedules_not_yet_due(fake_sarvam, business_config):
     person = await _person("+919800000002")
     schedule = await _due_schedule(person, scheduled_at=datetime.now(UTC) + timedelta(hours=1))
 
-    place_call = AsyncMock(return_value=EdesyPlaceCallResponse(call_id="sid-x"))
-    with patch(PLACE_CALL, place_call):
-        assert await dispatch_due_calls_once() == 0
+    assert await dispatch_due_calls_once() == 0
 
-    place_call.assert_not_awaited()
+    assert fake_sarvam.placed == []
     assert (await CallSchedule.get(schedule.id)).status == "pending"
 
 
 @pytest.mark.asyncio
-async def test_dispatch_failure_marks_schedule_missed(edesy_agent, business_config):
+async def test_dispatch_failure_marks_schedule_missed(fake_sarvam, business_config):
     """On the LAST allowed attempt (earlier attempts are retried — see test_scheduled_call_retry.py)."""
     person = await _person("+919800000003")
     schedule = await _due_schedule(person, attempt_number=settings.scheduled_call_retry_max_attempts)
 
-    with patch(PLACE_CALL, AsyncMock(side_effect=EdesyIntegrationError("boom"))):
-        assert await dispatch_due_calls_once() == 0
+    fake_sarvam.place_error = SarvamIntegrationError("boom")
+    assert await dispatch_due_calls_once() == 0
 
     refreshed = await CallSchedule.get(schedule.id)
     assert refreshed.status == "missed"
-    assert refreshed.edesy_call_id is None
+    assert refreshed.provider_call_id is None
 
 
 @pytest.mark.asyncio
-async def test_dispatch_cancels_schedule_for_deleted_person(edesy_agent, business_config):
+async def test_dispatch_cancels_schedule_for_deleted_person(fake_sarvam, business_config):
     person = await _person("+919800000004")
     person.is_deleted = True
     await person.save()
     schedule = await _due_schedule(person)
 
-    place_call = AsyncMock(return_value=EdesyPlaceCallResponse(call_id="sid-x"))
-    with patch(PLACE_CALL, place_call):
-        await dispatch_due_calls_once()
+    await dispatch_due_calls_once()
 
-    place_call.assert_not_awaited()
+    assert fake_sarvam.placed == []
     assert (await CallSchedule.get(schedule.id)).status == "cancelled"
 
 
 @pytest.mark.asyncio
 async def test_dispatch_then_answered_webhook_completes_schedule(
-    client: AsyncClient, edesy_agent, business_config
+    client: AsyncClient, fake_sarvam, business_config
 ):
     person = await _person("+919800000005", "Ravi")
     schedule = await _due_schedule(person)
-    with patch(PLACE_CALL, AsyncMock(return_value=EdesyPlaceCallResponse(call_id="sid-e2e-1"))):
-        await dispatch_due_calls_once()
+    await dispatch_due_calls_once()
+    placed = fake_sarvam.placed[-1]
 
-    response = await _post_edesy_webhook(client, "sid-e2e-1", "+919800000005", "completed", "APPOINTMENT_BOOKED")
-    assert response.status_code == 200
+    await webhook_for_placed(client, placed, disposition="SUCCESS")
 
     assert (await CallSchedule.get(schedule.id)).status == "completed"
-    call = await Call.find_one(Call.edesy_call_id == "sid-e2e-1")
+    call = await Call.find_one(Call.provider_call_id == placed.attempt_id)
     assert call.call_type == "outbound_admin_scheduled"
     assert call.direction == "outbound"
     assert call.call_schedule_id == str(schedule.id)
@@ -193,15 +168,14 @@ async def test_dispatch_then_answered_webhook_completes_schedule(
 
 @pytest.mark.asyncio
 async def test_dispatch_then_no_answer_webhook_marks_schedule_missed(
-    client: AsyncClient, edesy_agent, business_config
+    client: AsyncClient, fake_sarvam, business_config
 ):
     """On the LAST allowed attempt (earlier attempts are retried — see test_scheduled_call_retry.py)."""
     person = await _person("+919800000006")
     schedule = await _due_schedule(person, attempt_number=settings.scheduled_call_retry_max_attempts)
-    with patch(PLACE_CALL, AsyncMock(return_value=EdesyPlaceCallResponse(call_id="sid-e2e-2"))):
-        await dispatch_due_calls_once()
+    await dispatch_due_calls_once()
 
-    await _post_edesy_webhook(client, "sid-e2e-2", "+919800000006", "no_answer", None)
+    await webhook_for_placed(client, fake_sarvam.placed[-1], status="no_answer")
 
     assert (await CallSchedule.get(schedule.id)).status == "missed"
 
@@ -402,7 +376,7 @@ async def test_google_calendar_lifecycle_book_reschedule_cancel(business_config)
 
 @pytest.mark.asyncio
 async def test_admin_cancels_pending_scheduled_call_and_it_is_never_placed(
-    client: AsyncClient, auth_headers: dict, admin, edesy_agent, business_config
+    client: AsyncClient, auth_headers: dict, admin, fake_sarvam, business_config
 ):
     from app.models.audit_log import AuditLog
 
@@ -422,10 +396,8 @@ async def test_admin_cancels_pending_scheduled_call_and_it_is_never_placed(
     assert log.before["status"] == "pending"
     assert log.after["status"] == "cancelled"
 
-    place_call = AsyncMock(return_value=EdesyPlaceCallResponse(call_id="sid-never"))
-    with patch(PLACE_CALL, place_call):
-        await dispatch_due_calls_once()
-    place_call.assert_not_awaited()
+    await dispatch_due_calls_once()
+    assert fake_sarvam.placed == []
     assert (await CallSchedule.get(schedule.id)).status == "cancelled"
 
 

@@ -1,6 +1,6 @@
 """One-way, OUTBOUND-ONLY Google Calendar sync: mirrors our own book/reschedule/cancel actions
 onto a single pre-shared Google Calendar, purely for the doctor's own visibility. There is no
-inbound direction at all — patients can only book/reschedule/cancel via the Edesy AI phone system;
+inbound direction at all — patients can only book/reschedule/cancel via the Sarvam AI phone system;
 Google Calendar is never read back into this system. Our MongoDB stays authoritative throughout.
 
 Outbound pushes are poll-based (workers/tasks/google_calendar_push_task.py), not fired inline from

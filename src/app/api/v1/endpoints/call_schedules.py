@@ -35,7 +35,9 @@ def _to_out(schedule: CallSchedule, person: Person | None = None) -> CallSchedul
         status=schedule.status,
         attempt_number=schedule.attempt_number,
         created_by=schedule.created_by,
-        edesy_call_id=schedule.edesy_call_id,
+        provider=schedule.provider,
+        provider_call_id=schedule.provider_call_id,
+        provider_conversation_id=schedule.provider_conversation_id,
         created_at=schedule.created_at,
     )
 

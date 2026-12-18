@@ -16,8 +16,13 @@ class CallRepository:
             return None
         return call
 
-    async def get_by_edesy_call_id(self, edesy_call_id: str) -> Call | None:
-        return await Call.find_one(Call.edesy_call_id == edesy_call_id)
+    async def get_by_provider_call_id(self, provider_call_id: str) -> Call | None:
+        return await Call.find_one(Call.provider_call_id == provider_call_id)
+
+    async def get_by_provider_conversation_id(self, conversation_id: str) -> Call | None:
+        return await Call.find_one(
+            Call.provider_conversation_id == conversation_id, Call.is_deleted == False  # noqa: E712
+        )
 
     async def list_filtered(
         self,

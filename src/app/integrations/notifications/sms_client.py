@@ -1,4 +1,4 @@
-"""OPTIONAL appointment-reminder notifications (SMS/WhatsApp/email) — unrelated to Edesy. The
+"""OPTIONAL appointment-reminder notifications (SMS/WhatsApp/email) — unrelated to the voice agent. The
 requirements PDF (§8.4) lists this as an open clarification question, not confirmed scope, so no
 provider is wired in. This function is honest about that rather than pretending to send anything.
 """

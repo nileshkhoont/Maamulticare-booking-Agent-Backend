@@ -1,6 +1,6 @@
 """One-way, OUTBOUND-ONLY WhatsApp notifications: sends a pre-approved template message to the
 patient whenever appointment_service.py books/reschedules/cancels their appointment. Patients can
-NEVER act on an appointment through WhatsApp — only via the Edesy AI phone system. Any reply they
+NEVER act on an appointment through WhatsApp — only via the Sarvam AI phone system. Any reply they
 send lands in the clinic's own WhatsApp Business app for a human to read; this system never
 processes it (see api/v1/endpoints/webhooks.py's POST /webhooks/whatsapp, which logs and ignores
 `messages[]` payload entries by design).

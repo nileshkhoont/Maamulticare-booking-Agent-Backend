@@ -7,12 +7,15 @@ from app.core.config import settings
 from app.core.constants import (
     CallPurpose,
     CallScheduleStatus,
+    VoiceProvider,
 )
-from app.core.exceptions import EdesyIntegrationError
+from app.core.exceptions import SarvamIntegrationError, SarvamPlacementUncertainError
 from app.core.logging import get_logger
 from app.db.mongodb import close_db, connect_db
-from app.integrations.edesy.client import edesy_client
-from app.integrations.edesy.prompts.reminder_variables import build_reminder_variables
+from app.integrations.sarvam.apps import app_for_purpose
+from app.integrations.sarvam.client import sarvam_client
+from app.integrations.sarvam.variables import build_reminder_variables
+from app.integrations.sarvam.webhook_security import outbound_webhook_url
 from app.models.appointment import Appointment
 from app.models.call_schedule import CallSchedule
 from app.repositories.appointment_repository import ACTIVE_STATUSES
@@ -37,42 +40,27 @@ def _ist_dt(d: date, hhmm: str) -> datetime:
     return datetime(d.year, d.month, d.day, h, m, 0, tzinfo=BUSINESS_TIMEZONE)
 
 
-def get_reminder_agent_id(purpose: CallPurpose | str) -> str | None:
-    """Returns the Edesy agent ID configured for the given reminder call purpose.
-
-    - appointment_reminder_day_before -> EDESY_DAY_BEFORE_AGENT_ID (fallback: EDESY_REMINDER_AGENT_ID)
-    - appointment_reminder_morning    -> EDESY_MORNING_AGENT_ID    (fallback: EDESY_REMINDER_AGENT_ID)
-    - other purposes                  -> None (booking agent ID is NEVER used for reminders)
-    """
-    purpose_val = purpose.value if isinstance(purpose, CallPurpose) else str(purpose)
-    if purpose_val == CallPurpose.appointment_reminder_day_before.value:
-        return (
-            (settings.edesy_day_before_agent_id or "").strip()
-            or (settings.edesy_reminder_agent_id or "").strip()
-            or None
-        )
-    if purpose_val == CallPurpose.appointment_reminder_morning.value:
-        return (
-            (settings.edesy_morning_agent_id or "").strip()
-            or (settings.edesy_reminder_agent_id or "").strip()
-            or None
-        )
-    return None
-
-
 async def dispatch_reminder_calls_once() -> int:
     """Core reminder dispatch tick: enforces wall-clock batch slotting, concurrency limits,
-    window guards, and triggers Edesy calls.
+    window guards, and places the calls through Sarvam (day-before and morning reminders each use
+    their own agent; the booking agent is never used for reminders).
     """
     if not settings.reminders_enabled:
         return 0
 
     if not (
-        settings.edesy_reminder_agent_id
-        or settings.edesy_day_before_agent_id
-        or settings.edesy_morning_agent_id
+        app_for_purpose(CallPurpose.appointment_reminder_day_before)
+        or app_for_purpose(CallPurpose.appointment_reminder_morning)
     ):
-        logger.warning("reminder_dispatch_skipped", reason="EDESY_REMINDER_AGENT_ID not configured")
+        logger.warning(
+            "reminder_dispatch_skipped",
+            reason="SARVAM_DAY_BEFORE_APP_ID/_VERSION and SARVAM_MORNING_APP_ID/_VERSION not configured",
+        )
+        return 0
+    if not settings.sarvam_outbound_webhook_token_secret:
+        logger.warning(
+            "reminder_dispatch_skipped", reason="SARVAM_OUTBOUND_WEBHOOK_TOKEN_SECRET is not configured"
+        )
         return 0
 
     now_utc = datetime.now(UTC)
@@ -183,8 +171,8 @@ async def dispatch_reminder_calls_once() -> int:
                 skipped_count += 1
                 continue
 
-        agent_id = get_reminder_agent_id(candidate.call_purpose)
-        if not agent_id:
+        app = app_for_purpose(candidate.call_purpose)
+        if app is None:
             logger.warning(
                 "reminder_dispatch_skipped",
                 reason=f"No agent ID configured for {candidate.call_purpose.value}",
@@ -217,46 +205,53 @@ async def dispatch_reminder_calls_once() -> int:
             appointment_datetime=schedule.appointment_datetime or apt.appointment_datetime,
             appointment_id=str(apt.id),
             appointment_datetime_utc=apt.appointment_datetime,
+            call_ref=str(schedule.id),
         )
-        context = {
-            "call_schedule_id": str(schedule.id),
-            "person_id": str(person.id),
-            "appointment_id": str(apt.id),
-            "reminder_type": reminder_type,
-        }
 
+        await schedule.update(
+            Set(
+                {
+                    CallSchedule.provider: VoiceProvider.sarvam,
+                    CallSchedule.provider_call_id: None,
+                    CallSchedule.provider_conversation_id: None,
+                }
+            )
+        )
         try:
-            place_call_resp = await edesy_client.place_call(
-                agent_id=agent_id,
+            attempt_id = await sarvam_client.place_outbound_call(
+                app_id=app.app_id,
+                app_version=app.version,
                 phone_number=person.phone_number,
-                from_number=settings.edesy_from_number,
-                idempotency_key=str(schedule.id),
-                context=context,
-                variables=variables,
+                agent_variables=variables,
+                webhook_url=outbound_webhook_url(str(schedule.id), schedule.attempt_number),
+                webhook_metadata={
+                    "call_schedule_id": str(schedule.id),
+                    "attempt_number": schedule.attempt_number,
+                },
             )
-            await schedule.update(
-                Set(
-                    {
-                        CallSchedule.edesy_call_id: place_call_resp.call_id,
-                        CallSchedule.edesy_conversation_id: place_call_resp.conversation_id,
-                    }
-                )
-            )
-            dispatched_count += 1
-            logger.info(
-                "reminder_call_dispatched",
-                schedule_id=str(schedule.id),
-                edesy_call_id=place_call_resp.call_id,
-                purpose=schedule.call_purpose,
-                attempt=schedule.attempt_number,
-            )
-        except EdesyIntegrationError as exc:
+        except SarvamPlacementUncertainError as exc:
+            # Maybe ringing: left in_progress for its webhook / the stuck-call sweep, never placed
+            # twice (see outbound_call_task's module docstring).
+            logger.error("reminder_dispatch_uncertain", schedule_id=str(schedule.id), error=str(exc))
+            continue
+        except SarvamIntegrationError as exc:
             logger.error(
-                "reminder_dispatch_edesy_error",
+                "reminder_dispatch_sarvam_error",
                 schedule_id=str(schedule.id),
                 error=str(exc),
             )
             await schedule.update(Set({CallSchedule.status: CallScheduleStatus.missed}))
+            continue
+
+        await schedule.update(Set({CallSchedule.provider_call_id: attempt_id}))
+        dispatched_count += 1
+        logger.info(
+            "reminder_call_dispatched",
+            schedule_id=str(schedule.id),
+            attempt_id=attempt_id,
+            purpose=schedule.call_purpose,
+            attempt=schedule.attempt_number,
+        )
 
     # f. Log one line per tick
     remaining_due = len(await call_schedule_repository.list_due_reminders(now_utc, limit=100))

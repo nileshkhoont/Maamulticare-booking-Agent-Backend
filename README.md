@@ -1,9 +1,10 @@
 # AI Calling Agent — Backend
 
 FastAPI + MongoDB (Beanie) backend for the AI Calling Agent. Calling itself is delegated entirely
-to the hosted **Edesy AI Voice Agent** (`voice-agent.edesy.in`) — this service holds business data
+to **Sarvam Samvaad** voice agents (`apps.sarvam.ai`) — this service holds business data
 (persons, appointments, business_config), decides *when* to call people (the `call_schedules`
-queue), exposes the HTTP tools Edesy's agent calls mid-conversation, and receives Edesy's webhooks.
+queue), places those calls through Sarvam's Instant Outbound API, exposes the HTTP tools the
+agents call mid-conversation, and receives Sarvam's call webhooks.
 
 ## Setup
 
@@ -29,21 +30,32 @@ uvicorn app.main:app --app-dir src --reload --port 5000
 
 Open http://localhost:5000/docs for the interactive API docs.
 
-## Wiring up Edesy (once real credentials exist)
+## Wiring up Sarvam
 
-The agent, its prompt/greeting, and its Custom Functions are all created and edited directly in
-the Edesy dashboard — not from this codebase.
+The agents, their prompts and their tools are created and edited in the Sarvam dashboard — not
+from this codebase.
 
-1. Set `EDESY_API_KEY` in `.env`.
-2. Set `PUBLIC_BASE_URL` to this backend's publicly reachable HTTPS URL (Edesy's servers call
+1. Set `SARVAM_ORG_ID`, `SARVAM_WORKSPACE_ID` and `SARVAM_API_KEY` in `.env`, plus the phone
+   connection: `SARVAM_CONNECTION_ID` and `SARVAM_AGENT_PHONE_NUMBER`.
+2. Set `PUBLIC_BASE_URL` to this backend's publicly reachable HTTPS URL (Sarvam's servers call
    `agent_tools`/`webhooks` from outside your network — `localhost` will not work here).
-3. In the Edesy dashboard, create the agent and register each of the 5
-   `api/v1/endpoints/agent_tools.py` endpoints as a Custom Function (`POST
-   {PUBLIC_BASE_URL}/api/v1/agent-tools/<name>`, header `X-Tool-Secret: <AGENT_TOOL_SECRET>`).
-   Copy the agent's id into `EDESY_AGENT_ID` in `.env`.
-4. In the Edesy dashboard, configure a **signed webhook subscription** (not the one-off
-   `callbackUrl`) pointing at `POST {PUBLIC_BASE_URL}/api/v1/webhooks/edesy`, using
-   `EDESY_WEBHOOK_SECRET`.
+3. On each agent, register the `api/v1/endpoints/agent_tools.py` endpoints it uses as tools
+   (`POST {PUBLIC_BASE_URL}/api/v1/agent-tools/<name>`, header `X-Tool-Secret: <AGENT_TOOL_SECRET>`).
+   Put each agent's id and committed version in `.env`: `SARVAM_MAIN_APP_ID/_VERSION`,
+   `SARVAM_WEB_ENQUIRY_APP_ID/_VERSION`, `SARVAM_DAY_BEFORE_APP_ID/_VERSION`,
+   `SARVAM_MORNING_APP_ID/_VERSION`.
+4. Outbound calls: set `SARVAM_OUTBOUND_WEBHOOK_TOKEN_SECRET` to a long random string. Each call
+   is placed with its own webhook URL (`{PUBLIC_BASE_URL}/api/v1/webhooks/sarvam/outbound?...`),
+   so nothing has to be set up in the dashboard for it.
+5. Inbound calls: in the inbound deployment, save a webhook pointing at
+   `POST {PUBLIC_BASE_URL}/api/v1/webhooks/sarvam/inbound` and copy its signing secret
+   (`whsec_...`) into `SARVAM_INBOUND_WEBHOOK_SIGNING_SECRET`.
+
+### Moving an existing database from Edesy
+
+Run once after deploying this version: `python scripts/migrate_edesy_fields.py` (moves the old
+`edesy_*` fields to `provider_*`). To roll back: deploy the previous (Edesy) version, then run
+this script with `--reverse` from this version's checkout.
 
 ## Workers
 

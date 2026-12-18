@@ -4,7 +4,22 @@ os.environ.setdefault("MONGODB_URI", "mongodb://127.0.0.1:27017")
 os.environ.setdefault("MONGODB_DB_NAME", "ai_calling_agent_test")
 os.environ.setdefault("JWT_SECRET_KEY", "test-secret")
 os.environ.setdefault("AGENT_TOOL_SECRET", "test-tool-secret")
-os.environ.setdefault("EDESY_WEBHOOK_SECRET", "test-webhook-secret")
+# Sarvam: test values only — every Sarvam HTTP call is faked (tests/sarvam_helpers.py).
+os.environ.setdefault("SARVAM_ORG_ID", "test-org")
+os.environ.setdefault("SARVAM_WORKSPACE_ID", "test-workspace")
+os.environ.setdefault("SARVAM_API_KEY", "test-sarvam-key")
+os.environ.setdefault("SARVAM_CONNECTION_ID", "test-connection")
+os.environ.setdefault("SARVAM_AGENT_PHONE_NUMBER", "test-agent-number")
+os.environ.setdefault("SARVAM_MAIN_APP_ID", "main-app")
+os.environ.setdefault("SARVAM_MAIN_APP_VERSION", "3")
+os.environ.setdefault("SARVAM_WEB_ENQUIRY_APP_ID", "web-app")
+os.environ.setdefault("SARVAM_WEB_ENQUIRY_APP_VERSION", "3")
+os.environ.setdefault("SARVAM_DAY_BEFORE_APP_ID", "day-before-app")
+os.environ.setdefault("SARVAM_DAY_BEFORE_APP_VERSION", "3")
+os.environ.setdefault("SARVAM_MORNING_APP_ID", "morning-app")
+os.environ.setdefault("SARVAM_MORNING_APP_VERSION", "3")
+os.environ.setdefault("SARVAM_INBOUND_WEBHOOK_SIGNING_SECRET", "whsec_test-inbound-secret")
+os.environ.setdefault("SARVAM_OUTBOUND_WEBHOOK_TOKEN_SECRET", "test-outbound-token-secret")
 os.environ.setdefault("GOOGLE_SERVICE_ACCOUNT_JSON", "")
 os.environ.setdefault("GOOGLE_CALENDAR_ID", "test-calendar-id@group.calendar.google.com")
 os.environ.setdefault("META_WHATSAPP_ACCESS_TOKEN", "test-whatsapp-token")
@@ -12,6 +27,7 @@ os.environ.setdefault("META_WHATSAPP_PHONE_NUMBER_ID", "test-phone-number-id")
 os.environ.setdefault("META_WHATSAPP_APP_SECRET", "test-whatsapp-app-secret")
 os.environ.setdefault("META_WHATSAPP_WEBHOOK_VERIFY_TOKEN", "test-whatsapp-verify-token")
 
+import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
 
@@ -60,6 +76,16 @@ async def admin() -> Admin:
     )
     await admin.insert()
     return admin
+
+
+@pytest.fixture(autouse=True)
+def fake_sarvam(monkeypatch):
+    """Replaces every Sarvam API call of the shared client with an in-memory fake (see
+    tests/sarvam_helpers.py) — autouse, so no test can ever reach the real Sarvam API. Tests of
+    the client itself build their own SarvamClient on a mocked HTTP transport."""
+    from tests.sarvam_helpers import FakeSarvam
+
+    return FakeSarvam.install(monkeypatch)
 
 
 @pytest_asyncio.fixture

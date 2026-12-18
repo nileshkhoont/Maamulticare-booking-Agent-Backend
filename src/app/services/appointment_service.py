@@ -42,7 +42,7 @@ class AppointmentService:
         duration_minutes: int | None = None,
         notes: str | None = None,
         created_by_call_id: str | None = None,
-        pending_edesy_call_id: str | None = None,
+        pending_call_ref: str | None = None,
     ) -> Appointment:
         if await person_repository.get_by_id(person_id) is None:
             raise NotFoundError("Person not found")
@@ -60,7 +60,7 @@ class AppointmentService:
             booking_source=booking_source,
             notes=notes,
             created_by_call_id=created_by_call_id,
-            pending_edesy_call_id=pending_edesy_call_id,
+            pending_call_ref=pending_call_ref,
             # Queued for workers/tasks/google_calendar_push_task.py's sweep to push to Google Calendar.
             google_calendar_sync_status=GoogleCalendarSyncStatus.pending,
             # Queued for workers/tasks/whatsapp_push_task.py's sweep to WhatsApp the patient — but
@@ -87,7 +87,7 @@ class AppointmentService:
         new_appointment_datetime: datetime,
         notes: str | None = None,
         created_by_call_id: str | None = None,
-        pending_edesy_call_id: str | None = None,
+        pending_call_ref: str | None = None,
     ) -> Appointment:
         existing = await appointment_repository.get_by_id(appointment_id)
         if existing is None or existing.status not in (
@@ -118,7 +118,7 @@ class AppointmentService:
             original_appointment_id=str(existing.id),
             notes=notes or existing.notes,
             created_by_call_id=created_by_call_id,
-            pending_edesy_call_id=pending_edesy_call_id,
+            pending_call_ref=pending_call_ref,
             # Queued for the push sweep like book_first_time.
             google_calendar_sync_status=GoogleCalendarSyncStatus.pending,
             # Queued for the WhatsApp push sweep — "rescheduled" message, new date/time — only

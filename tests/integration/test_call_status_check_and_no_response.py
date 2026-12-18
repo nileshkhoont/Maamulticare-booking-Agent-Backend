@@ -1,28 +1,23 @@
-"""Faster handling of calls that never connect, and retries for connected calls where nobody was
-reached:
+"""Handling of calls that never connect, and retries for connected calls where nobody was reached
+(the same rules as before the Sarvam switch, now fed by Sarvam's data):
 
-- call_status_check_task: Edesy sends no webhook for a call that never connected, so every minute
-  each call in progress > 2 minutes is looked up on Edesy; not_connected / failed settles it at
-  once (retry, or missed after the last attempt; reminders straight to missed).
-- Webhook WITHOUT an outcome (silent / hung-up calls — Edesy fills its Outcome in later): the call
-  shows No Answer (silent) / Answered (spoke), Outcome empty, and the scheduled call stays
-  in_progress; the 1-minute check then reads Edesy's Outcome + turnCount and decides with the same
-  rules (or by silence once 10 minutes have passed with no Outcome).
-- Webhook: a connected call whose Edesy outcome shows nobody was reached (silent NO_DECISION /
+- Webhook: a call that never connected (no_answer / busy / failed) is retried, or missed after the
+  last attempt. A connected call whose disposition shows nobody was reached (silent NO_DECISION /
   NO_RESPONSE, NO_ANSWER, VOICEMAIL, BUSY, FAILED) is retried; after the last attempt the scheduled
   call becomes `no_response`. The Calls page shows No Answer / Line Busy / Failed and the outcome.
+- call_status_check_task (backup for a lost webhook): each call in progress > 2 minutes is looked up
+  by attempt_id in Sarvam's attempts list and settled with the same rules.
 """
 
-import json
 from datetime import UTC, datetime, timedelta
-from unittest.mock import AsyncMock, patch
 
 import pytest
 from httpx import AsyncClient
+from tests.sarvam_helpers import outbound_payload, post_outbound_webhook
 
 from app.core.config import settings
-from app.core.exceptions import EdesyIntegrationError
-from app.integrations.edesy.schemas import EdesyCallDetail, EdesyCallSummary, EdesyPlaceCallResponse
+from app.core.exceptions import SarvamIntegrationError
+from app.integrations.sarvam.schemas import Attempt
 from app.models.call import Call
 from app.models.call_schedule import CallSchedule
 from app.models.person import Person
@@ -30,15 +25,11 @@ from app.workers.tasks.call_status_check_task import check_in_progress_calls_onc
 from app.workers.tasks.outbound_call_task import dispatch_due_calls_once
 from app.workers.tasks.recording_backfill_task import backfill_missing_recordings_once
 
-GET_CALL = "app.workers.tasks.call_status_check_task.edesy_client.get_call"
-LIST_CALLS = "app.workers.tasks.call_status_check_task.edesy_client.list_calls"
-PLACE_CALL = "app.workers.tasks.outbound_call_task.edesy_client.place_call"
+PHONE = "+919510211376"
+SILENT = [("agent", "Namaste! ... Are you there?")]
+SPOKE = [("agent", "Namaste!"), ("user", "Not now, thanks.")]
 
-SILENT = [{"speaker": "agent", "text": "Namaste! ... Are you there?"}]
-SPOKE = [
-    {"speaker": "agent", "text": "Namaste!"},
-    {"speaker": "user", "text": "Not now, thanks."},
-]
+_attempt_counter = iter(range(1, 10_000))
 
 
 @pytest.fixture(autouse=True)
@@ -48,11 +39,8 @@ def retry_settings(monkeypatch):
     monkeypatch.setattr(settings, "call_status_check_after_minutes", 2)
 
 
-_phone_counter = iter(range(100, 1000))
-
-
 async def _person() -> Person:
-    person = Person(phone_number=f"+91983300{next(_phone_counter):04d}", full_name="Status Test")
+    person = Person(phone_number=PHONE, full_name="Status Test")
     await person.insert()
     return person
 
@@ -64,8 +52,8 @@ async def _in_progress(person: Person, **overrides) -> CallSchedule:
         call_purpose="admin_scheduled",
         requested_by="admin",
         status="in_progress",
-        edesy_call_id=f"sid-{person.phone_number}",
-        edesy_conversation_id=f"conv-{person.phone_number}",
+        provider="sarvam",
+        provider_call_id=f"attempt-status-{next(_attempt_counter)}",
         dispatched_at=datetime.now(UTC) - timedelta(minutes=3),
     )
     fields.update(overrides)
@@ -74,42 +62,34 @@ async def _in_progress(person: Person, **overrides) -> CallSchedule:
     return schedule
 
 
-async def _post_call_ended(
-    client: AsyncClient,
-    call_sid: str,
-    phone: str,
-    disposition: str | None,
-    transcript: list[dict],
-    status: str = "completed",
-    end_reason: str = "USER_HANGUP",
-    conversation_id: str | None = None,
-    turn_count: int | None = None,
-):
-    call = {"callSid": call_sid, "direction": "outbound", "from": phone, "duration": 30}
-    if conversation_id is not None:
-        call["id"] = conversation_id
-    if turn_count is not None:
-        call["turnCount"] = turn_count
-    # Like Edesy: a silent / hung-up call's webhook carries only the status, no disposition at all.
-    outcome = {"status": status, "endReason": end_reason}
-    if disposition is not None:
-        outcome["disposition"] = disposition
-    payload = {
-        "event": "call.ended",
-        "timestamp": datetime.now(UTC).isoformat(),
-        "call": call,
-        "outcome": outcome,
-        "transcript": transcript,
-    }
-    response = await client.post(
-        "/api/v1/webhooks/edesy",
-        content=json.dumps(payload).encode(),
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {settings.edesy_webhook_secret}",
-        },
+async def _webhook(client: AsyncClient, schedule: CallSchedule, disposition, transcript, status="connected"):
+    payload = outbound_payload(
+        schedule.provider_call_id,
+        str(schedule.id),
+        attempt_number=schedule.attempt_number,
+        status=status,
+        disposition=disposition,
+        transcript=transcript,
     )
+    response = await post_outbound_webhook(client, payload)
     assert response.status_code == 200
+
+
+def _attempt(
+    schedule: CallSchedule,
+    status: str,
+    disposition: str | None = None,
+    ended_minutes_ago: float | None = 6,
+    interaction_id: str | None = "20261215/status-check",
+) -> Attempt:
+    end = (datetime.now(UTC) - timedelta(minutes=ended_minutes_ago)).replace(tzinfo=None) if ended_minutes_ago is not None else None
+    return Attempt(
+        attempt_id=schedule.provider_call_id,
+        interaction_id=interaction_id if status == "connected" else None,
+        connectivity_status=status,
+        end_datetime=end,
+        agent_variables={"disposition": disposition} if disposition else {},
+    )
 
 
 # --- Webhook: connected, nobody reached ----------------------------------------------------------
@@ -117,12 +97,11 @@ async def _post_call_ended(
 
 @pytest.mark.asyncio
 async def test_silent_no_decision_is_retried_and_shown_as_no_answer(client: AsyncClient, business_config):
-    person = await _person()
-    schedule = await _in_progress(person)
+    schedule = await _in_progress(await _person())
 
-    await _post_call_ended(client, schedule.edesy_call_id, person.phone_number, "NO_DECISION", SILENT)
+    await _webhook(client, schedule, "NO_DECISION", SILENT)
 
-    call = await Call.find_one(Call.edesy_call_id == schedule.edesy_call_id)
+    call = await Call.find_one(Call.provider_call_id == schedule.provider_call_id)
     assert call.call_status == "no_answer"
     assert call.outcome == "no_decision"
     refreshed = await CallSchedule.get(schedule.id)
@@ -131,15 +110,12 @@ async def test_silent_no_decision_is_retried_and_shown_as_no_answer(client: Asyn
 
 
 @pytest.mark.asyncio
-async def test_no_decision_where_the_person_spoke_is_a_real_conversation(
-    client: AsyncClient, business_config
-):
-    person = await _person()
-    schedule = await _in_progress(person)
+async def test_no_decision_where_the_person_spoke_is_a_real_conversation(client: AsyncClient, business_config):
+    schedule = await _in_progress(await _person())
 
-    await _post_call_ended(client, schedule.edesy_call_id, person.phone_number, "NO_DECISION", SPOKE)
+    await _webhook(client, schedule, "NO_DECISION", SPOKE)
 
-    call = await Call.find_one(Call.edesy_call_id == schedule.edesy_call_id)
+    call = await Call.find_one(Call.provider_call_id == schedule.provider_call_id)
     assert call.call_status == "answered"
     assert call.outcome == "no_decision"
     refreshed = await CallSchedule.get(schedule.id)
@@ -149,13 +125,10 @@ async def test_no_decision_where_the_person_spoke_is_a_real_conversation(
 
 @pytest.mark.parametrize("disposition", ["NO_DECISION", "NO_RESPONSE"])
 @pytest.mark.asyncio
-async def test_silent_call_on_last_attempt_becomes_no_response(
-    client: AsyncClient, business_config, disposition: str
-):
-    person = await _person()
-    schedule = await _in_progress(person, attempt_number=3)
+async def test_silent_call_on_last_attempt_becomes_no_response(client: AsyncClient, business_config, disposition):
+    schedule = await _in_progress(await _person(), attempt_number=3)
 
-    await _post_call_ended(client, schedule.edesy_call_id, person.phone_number, disposition, SILENT)
+    await _webhook(client, schedule, disposition, SILENT)
 
     refreshed = await CallSchedule.get(schedule.id)
     assert refreshed.status == "no_response"
@@ -175,13 +148,12 @@ async def test_silent_call_on_last_attempt_becomes_no_response(
 async def test_not_reached_outcomes_are_retried(
     client: AsyncClient, business_config, disposition: str, call_status: str, outcome: str
 ):
-    person = await _person()
-    schedule = await _in_progress(person)
+    schedule = await _in_progress(await _person())
 
     # Even if the person said something (e.g. a voicemail greeting transcribed as the user).
-    await _post_call_ended(client, schedule.edesy_call_id, person.phone_number, disposition, SPOKE)
+    await _webhook(client, schedule, disposition, SPOKE)
 
-    call = await Call.find_one(Call.edesy_call_id == schedule.edesy_call_id)
+    call = await Call.find_one(Call.provider_call_id == schedule.provider_call_id)
     assert call.call_status == call_status
     assert call.outcome == outcome
     refreshed = await CallSchedule.get(schedule.id)
@@ -191,35 +163,21 @@ async def test_not_reached_outcomes_are_retried(
 
 @pytest.mark.parametrize("disposition", ["NO_ANSWER", "VOICEMAIL", "BUSY", "FAILED"])
 @pytest.mark.asyncio
-async def test_not_reached_outcome_on_last_attempt_becomes_no_response(
-    client: AsyncClient, business_config, disposition: str
-):
-    person = await _person()
-    schedule = await _in_progress(person, attempt_number=3)
+async def test_not_reached_outcome_on_last_attempt_becomes_no_response(client: AsyncClient, business_config, disposition):
+    schedule = await _in_progress(await _person(), attempt_number=3)
 
-    await _post_call_ended(client, schedule.edesy_call_id, person.phone_number, disposition, SILENT)
+    await _webhook(client, schedule, disposition, SILENT)
 
     assert (await CallSchedule.get(schedule.id)).status == "no_response"
 
 
 @pytest.mark.asyncio
-async def test_never_connected_webhook_on_last_attempt_is_missed_not_no_response(
-    client: AsyncClient, business_config
-):
-    person = await _person()
-    schedule = await _in_progress(person, attempt_number=3)
+async def test_never_connected_webhook_on_last_attempt_is_missed_not_no_response(client: AsyncClient, business_config):
+    schedule = await _in_progress(await _person(), attempt_number=3)
 
-    await _post_call_ended(
-        client,
-        schedule.edesy_call_id,
-        person.phone_number,
-        "FAILED",
-        [],
-        status="failed",
-        end_reason="NOT_CONNECTED",
-    )
+    await _webhook(client, schedule, None, [], status="failed")
 
-    call = await Call.find_one(Call.edesy_call_id == schedule.edesy_call_id)
+    call = await Call.find_one(Call.provider_call_id == schedule.provider_call_id)
     assert call.call_status == "failed"
     assert (await CallSchedule.get(schedule.id)).status == "missed"
 
@@ -227,28 +185,26 @@ async def test_never_connected_webhook_on_last_attempt_is_missed_not_no_response
 @pytest.mark.asyncio
 async def test_reminder_silent_call_is_still_completed(client: AsyncClient, business_config):
     """Reminders are unchanged: a connected reminder call completes; the planner handles follow-up."""
-    person = await _person()
     schedule = await _in_progress(
-        person, call_purpose="appointment_reminder_day_before", requested_by="system", appointment_id="apt-x"
+        await _person(), call_purpose="appointment_reminder_day_before", requested_by="system", appointment_id="apt-x"
     )
 
-    await _post_call_ended(client, schedule.edesy_call_id, person.phone_number, "NO_DECISION", SILENT)
+    await _webhook(client, schedule, "NO_ACTION", SILENT)
 
-    call = await Call.find_one(Call.edesy_call_id == schedule.edesy_call_id)
-    assert call.call_status == "no_answer"
+    call = await Call.find_one(Call.provider_call_id == schedule.provider_call_id)
+    assert call.call_status == "answered"  # NO_ACTION is not a "nobody reached" value
     refreshed = await CallSchedule.get(schedule.id)
     assert refreshed.status == "completed"
     assert refreshed.attempt_number == 1
 
 
 @pytest.mark.asyncio
-async def test_unknown_edesy_outcome_is_stored_as_other(client: AsyncClient, business_config):
-    person = await _person()
-    schedule = await _in_progress(person)
+async def test_unknown_disposition_is_stored_as_other(client: AsyncClient, business_config):
+    schedule = await _in_progress(await _person())
 
-    await _post_call_ended(client, schedule.edesy_call_id, person.phone_number, "SOMETHING_NEW", SPOKE)
+    await _webhook(client, schedule, "SOMETHING_NEW", SPOKE)
 
-    call = await Call.find_one(Call.edesy_call_id == schedule.edesy_call_id)
+    call = await Call.find_one(Call.provider_call_id == schedule.provider_call_id)
     assert call.outcome == "other"
     assert call.call_status == "answered"
     assert (await CallSchedule.get(schedule.id)).status == "completed"
@@ -259,176 +215,201 @@ async def test_unknown_edesy_outcome_is_stored_as_other(client: AsyncClient, bus
     [
         ("SUCCESS", "success"),
         ("NOT_INTERESTED", "not_interested"),
-        ("PARTIAL", "call_time_limit"),
-        ("MAX_DURATION", "call_time_limit"),
-        ("CUSTOM", "other"),
-        ("APPOINTMENT_CONFIRMED", "success"),
+        ("WRONG_NUMBER", "wrong_number"),
+        ("DO_NOT_CALL", "do_not_call"),
         ("APPOINTMENT_RESCHEDULED", "success"),
         ("CONFIRMATION_DECLINED", "not_interested"),
     ],
 )
 @pytest.mark.asyncio
-async def test_other_outcomes_complete_without_retry(
-    client: AsyncClient, business_config, disposition: str, outcome: str
-):
-    person = await _person()
-    schedule = await _in_progress(person)
+async def test_other_outcomes_complete_without_retry(client: AsyncClient, business_config, disposition, outcome):
+    schedule = await _in_progress(await _person())
 
-    await _post_call_ended(client, schedule.edesy_call_id, person.phone_number, disposition, SILENT)
+    await _webhook(client, schedule, disposition, SILENT)
 
-    call = await Call.find_one(Call.edesy_call_id == schedule.edesy_call_id)
+    call = await Call.find_one(Call.provider_call_id == schedule.provider_call_id)
     assert call.outcome == outcome
     assert call.call_status == "answered"
     assert (await CallSchedule.get(schedule.id)).status == "completed"
 
 
-# --- 1-minute status check -----------------------------------------------------------------------
+# --- Fallback status check (attempts list) --------------------------------------------------------
 
 
-@pytest.mark.parametrize("edesy_status", ["not_connected", "failed"])
+@pytest.mark.parametrize("sarvam_status", ["no_answer", "busy", "failed"])
 @pytest.mark.asyncio
-async def test_check_requeues_a_call_that_never_connected(business_config, edesy_status: str):
-    person = await _person()
-    schedule = await _in_progress(person)
+async def test_check_requeues_a_call_that_never_connected(business_config, fake_sarvam, sarvam_status):
+    schedule = await _in_progress(await _person())
+    fake_sarvam.attempts[schedule.provider_call_id] = _attempt(schedule, sarvam_status)
 
-    get_call = AsyncMock(return_value=EdesyCallDetail(status=edesy_status))
-    with patch(GET_CALL, get_call):
-        assert await check_in_progress_calls_once() == 1
+    assert await check_in_progress_calls_once() == 1
 
-    get_call.assert_awaited_once_with(schedule.edesy_conversation_id)
+    assert fake_sarvam.attempt_lookups == [schedule.provider_call_id]
     refreshed = await CallSchedule.get(schedule.id)
     assert refreshed.status == "pending"
     assert refreshed.attempt_number == 2
-    assert refreshed.scheduled_at.replace(tzinfo=UTC) > datetime.now(UTC) + timedelta(minutes=4)
+    assert refreshed.scheduled_at > datetime.now(UTC) + timedelta(minutes=4)
 
 
 @pytest.mark.asyncio
-async def test_check_marks_last_attempt_missed(business_config):
-    person = await _person()
-    schedule = await _in_progress(person, attempt_number=3)
+async def test_check_marks_last_attempt_missed(business_config, fake_sarvam):
+    schedule = await _in_progress(await _person(), attempt_number=3)
+    fake_sarvam.attempts[schedule.provider_call_id] = _attempt(schedule, "no_answer")
 
-    with patch(GET_CALL, AsyncMock(return_value=EdesyCallDetail(status="not_connected"))):
-        assert await check_in_progress_calls_once() == 1
+    assert await check_in_progress_calls_once() == 1
 
     assert (await CallSchedule.get(schedule.id)).status == "missed"
 
 
 @pytest.mark.asyncio
-async def test_check_marks_a_cut_reminder_missed_without_requeue(business_config):
-    person = await _person()
+async def test_check_marks_a_cut_reminder_missed_without_requeue(business_config, fake_sarvam):
     schedule = await _in_progress(
-        person, call_purpose="appointment_reminder_morning", requested_by="system", appointment_id="apt-y"
+        await _person(), call_purpose="appointment_reminder_morning", requested_by="system", appointment_id="apt-y"
     )
+    fake_sarvam.attempts[schedule.provider_call_id] = _attempt(schedule, "failed")
 
-    with patch(GET_CALL, AsyncMock(return_value=EdesyCallDetail(status="not_connected"))):
-        assert await check_in_progress_calls_once() == 1
+    assert await check_in_progress_calls_once() == 1
 
     refreshed = await CallSchedule.get(schedule.id)
     assert refreshed.status == "missed"
     assert refreshed.attempt_number == 1
 
 
-@pytest.mark.parametrize("edesy_status", ["dialing", "completed", "something_new", None])
+@pytest.mark.parametrize(
+    ("status", "ended_minutes_ago"),
+    [("connected", None), ("connected", 2), ("something_new", 6), (None, 6)],
+)
 @pytest.mark.asyncio
-async def test_check_leaves_ringing_connected_or_unknown_calls_alone(business_config, edesy_status):
-    person = await _person()
-    schedule = await _in_progress(person)
+async def test_check_leaves_ongoing_recent_or_unknown_calls_alone(business_config, fake_sarvam, status, ended_minutes_ago):
+    """Still talking (no end time), ended so recently its webhook may still arrive, or a status we
+    don't know: left for the next tick."""
+    schedule = await _in_progress(await _person())
+    fake_sarvam.attempts[schedule.provider_call_id] = _attempt(schedule, status, "SUCCESS", ended_minutes_ago)
 
-    with patch(GET_CALL, AsyncMock(return_value=EdesyCallDetail(status=edesy_status))):
-        assert await check_in_progress_calls_once() == 0
+    assert await check_in_progress_calls_once() == 0
 
     assert (await CallSchedule.get(schedule.id)).status == "in_progress"
 
 
 @pytest.mark.asyncio
-async def test_check_waits_until_the_call_is_old_enough(business_config):
-    person = await _person()
-    schedule = await _in_progress(person, dispatched_at=datetime.now(UTC) - timedelta(seconds=30))
+async def test_check_waits_until_the_call_is_old_enough(business_config, fake_sarvam):
+    schedule = await _in_progress(await _person(), dispatched_at=datetime.now(UTC) - timedelta(seconds=30))
+    fake_sarvam.attempts[schedule.provider_call_id] = _attempt(schedule, "no_answer")
 
-    get_call = AsyncMock(return_value=EdesyCallDetail(status="not_connected"))
-    with patch(GET_CALL, get_call):
-        assert await check_in_progress_calls_once() == 0
+    assert await check_in_progress_calls_once() == 0
 
-    get_call.assert_not_awaited()
+    assert fake_sarvam.attempt_lookups == []
     assert (await CallSchedule.get(schedule.id)).status == "in_progress"
 
 
 @pytest.mark.asyncio
-async def test_check_does_not_call_edesy_when_nothing_is_in_progress(business_config):
-    get_call = AsyncMock()
-    list_calls = AsyncMock()
-    with patch(GET_CALL, get_call), patch(LIST_CALLS, list_calls):
-        assert await check_in_progress_calls_once() == 0
-    get_call.assert_not_awaited()
-    list_calls.assert_not_awaited()
+async def test_check_skips_rows_without_an_attempt_id(business_config, fake_sarvam):
+    """An uncertain placement (no attempt_id known) is left to its webhook / the stuck sweep."""
+    schedule = await _in_progress(await _person(), provider_call_id=None)
+
+    assert await check_in_progress_calls_once() == 0
+
+    assert fake_sarvam.attempt_lookups == []
+    assert (await CallSchedule.get(schedule.id)).status == "in_progress"
 
 
 @pytest.mark.asyncio
-async def test_check_falls_back_to_the_call_list_without_conversation_id(business_config):
-    """Rows dispatched before edesy_conversation_id was saved."""
-    person = await _person()
-    schedule = await _in_progress(person, edesy_conversation_id=None)
+async def test_check_skips_a_call_it_cannot_look_up(business_config, fake_sarvam, monkeypatch):
+    schedule = await _in_progress(await _person())
 
-    list_calls = AsyncMock(
-        return_value=[
-            EdesyCallSummary(conversationId="c-other", callSid="sid-other", status="completed"),
-            EdesyCallSummary(conversationId="c-this", callSid=schedule.edesy_call_id, status="not_connected"),
-        ]
-    )
-    get_call = AsyncMock()
-    with patch(LIST_CALLS, list_calls), patch(GET_CALL, get_call):
-        assert await check_in_progress_calls_once() == 1
+    # Not in the attempts list (yet) ...
+    assert await check_in_progress_calls_once() == 0
+    # ... or Sarvam is down.
+    from app.integrations.sarvam.client import sarvam_client
 
-    get_call.assert_not_awaited()
-    refreshed = await CallSchedule.get(schedule.id)
-    assert refreshed.status == "pending"
-    assert refreshed.attempt_number == 2
+    async def _down(*args, **kwargs):
+        raise SarvamIntegrationError("down")
+
+    monkeypatch.setattr(sarvam_client, "get_attempt", _down)
+    assert await check_in_progress_calls_once() == 0
+
+    assert (await CallSchedule.get(schedule.id)).status == "in_progress"
 
 
 @pytest.mark.parametrize(
-    "lookup", [AsyncMock(side_effect=EdesyIntegrationError("down")), AsyncMock(return_value=None)]
+    ("disposition", "transcript", "schedule_status", "attempt"),
+    [
+        ("NO_DECISION", SILENT, "pending", 2),
+        ("NO_DECISION", SPOKE, "completed", 1),
+        ("SUCCESS", SPOKE, "completed", 1),
+        ("CALLBACK_SCHEDULED", SPOKE, "completed", 1),
+        ("VOICEMAIL", SPOKE, "pending", 2),
+        (None, SILENT, "pending", 2),
+        (None, SPOKE, "completed", 1),
+    ],
 )
 @pytest.mark.asyncio
-async def test_check_skips_a_call_it_cannot_look_up(business_config, lookup):
-    person = await _person()
-    schedule = await _in_progress(person)
+async def test_check_settles_a_connected_call_whose_webhook_never_arrived(
+    business_config, fake_sarvam, disposition, transcript, schedule_status, attempt
+):
+    schedule = await _in_progress(await _person())
+    fake_sarvam.attempts[schedule.provider_call_id] = _attempt(schedule, "connected", disposition)
+    fake_sarvam.add_transcript(
+        "20261215/status-check", [("assistant" if r == "agent" else r, t) for r, t in transcript]
+    )
 
-    with patch(GET_CALL, lookup):
-        assert await check_in_progress_calls_once() == 0
+    assert await check_in_progress_calls_once() == 1
 
-    assert (await CallSchedule.get(schedule.id)).status == "in_progress"
+    refreshed = await CallSchedule.get(schedule.id)
+    assert refreshed.status == schedule_status
+    assert refreshed.attempt_number == attempt
+    # The call record is only ever written by the webhook.
+    assert await Call.find_one(Call.provider_call_id == schedule.provider_call_id) is None
+
+
+@pytest.mark.asyncio
+async def test_check_assumes_the_person_spoke_when_no_transcript_is_known(business_config, fake_sarvam):
+    schedule = await _in_progress(await _person())
+    fake_sarvam.attempts[schedule.provider_call_id] = _attempt(schedule, "connected", "NO_DECISION")
+    fake_sarvam.transcript_error = True
+
+    assert await check_in_progress_calls_once() == 1
+
+    assert (await CallSchedule.get(schedule.id)).status == "completed"
+
+
+@pytest.mark.asyncio
+async def test_check_completes_a_silent_reminder(business_config, fake_sarvam):
+    schedule = await _in_progress(
+        await _person(), call_purpose="appointment_reminder_morning", requested_by="system", appointment_id="apt-z"
+    )
+    fake_sarvam.attempts[schedule.provider_call_id] = _attempt(schedule, "connected", "NO_RESPONSE")
+    fake_sarvam.add_transcript("20261215/status-check", [("assistant", "Hello?")])
+
+    assert await check_in_progress_calls_once() == 1
+
+    refreshed = await CallSchedule.get(schedule.id)
+    assert refreshed.status == "completed"
+    assert refreshed.attempt_number == 1
 
 
 @pytest.mark.asyncio
 async def test_late_webhook_after_the_check_does_not_count_the_attempt_twice(
-    client: AsyncClient, business_config
+    client: AsyncClient, business_config, fake_sarvam
 ):
-    person = await _person()
-    schedule = await _in_progress(person)
-    with patch(GET_CALL, AsyncMock(return_value=EdesyCallDetail(status="not_connected"))):
-        await check_in_progress_calls_once()
+    schedule = await _in_progress(await _person())
+    fake_sarvam.attempts[schedule.provider_call_id] = _attempt(schedule, "no_answer")
+    await check_in_progress_calls_once()
 
-    await _post_call_ended(
-        client,
-        schedule.edesy_call_id,
-        person.phone_number,
-        "FAILED",
-        [],
-        status="failed",
-        end_reason="NOT_CONNECTED",
-    )
+    await _webhook(client, schedule, None, [], status="no_answer")
 
     refreshed = await CallSchedule.get(schedule.id)
     assert refreshed.status == "pending"
     assert refreshed.attempt_number == 2
+    # The late webhook still records the call itself.
+    assert await Call.find_one(Call.provider_call_id == schedule.provider_call_id) is not None
 
 
-# --- Dispatch / API / recordings ------------------------------------------------------------------
+# --- Dispatch / API / backfill --------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_dispatch_saves_the_conversation_id(monkeypatch, business_config):
-    monkeypatch.setattr(settings, "edesy_agent_id", "agent-test")
+async def test_dispatch_saves_the_attempt_id(business_config, fake_sarvam):
     person = await _person()
     schedule = CallSchedule(
         person_id=str(person.id),
@@ -438,19 +419,17 @@ async def test_dispatch_saves_the_conversation_id(monkeypatch, business_config):
     )
     await schedule.insert()
 
-    response = EdesyPlaceCallResponse(call_id="sid-dispatch", conversation_id="conv-dispatch")
-    with patch(PLACE_CALL, AsyncMock(return_value=response)):
-        assert await dispatch_due_calls_once() == 1
+    assert await dispatch_due_calls_once() == 1
 
     refreshed = await CallSchedule.get(schedule.id)
-    assert refreshed.edesy_call_id == "sid-dispatch"
-    assert refreshed.edesy_conversation_id == "conv-dispatch"
+    assert refreshed.status == "in_progress"
+    assert refreshed.provider == "sarvam"
+    assert refreshed.provider_call_id.startswith("attempt-")
+    assert refreshed.provider_conversation_id is None
 
 
 @pytest.mark.asyncio
-async def test_queue_api_filters_by_several_statuses(
-    client: AsyncClient, auth_headers: dict, business_config
-):
+async def test_queue_api_filters_by_several_statuses(client: AsyncClient, auth_headers: dict, business_config):
     person = await _person()
     ids = {}
     for status in ("missed", "no_response", "completed", "pending"):
@@ -495,272 +474,38 @@ async def test_dashboard_counts_no_response_calls(client: AsyncClient, auth_head
 
 
 @pytest.mark.asyncio
-async def test_recording_is_backfilled_for_a_no_answer_call(business_config):
-    person = await _person()
-    call = Call(
-        person_id=str(person.id),
-        call_type="outbound_admin_scheduled",
-        direction="outbound",
-        call_status="no_answer",
-        edesy_call_id="sid-rec",
-    )
-    await call.insert()
-
-    summaries = [EdesyCallSummary(conversationId="c-rec", callSid="sid-rec", recordingUrl="https://rec/1")]
-    with patch(
-        "app.workers.tasks.recording_backfill_task.edesy_client.list_calls", AsyncMock(return_value=summaries)
-    ):
-        assert await backfill_missing_recordings_once() == 1
-
-    assert (await Call.get(call.id)).recording_url == "https://rec/1"
-
-
-# --- Webhook without an Outcome, settled by the 1-minute check ------------------------------------
-
-BACKFILL_GET_CALL = "app.workers.tasks.recording_backfill_task.edesy_client.get_call"
-BACKFILL_LIST_CALLS = "app.workers.tasks.recording_backfill_task.edesy_client.list_calls"
-
-
-def _completed(
-    end_disposition: str | None = None, turn_count: int | None = None, ended_minutes_ago: float = 1
-) -> EdesyCallDetail:
-    end_time = (datetime.now(UTC) - timedelta(minutes=ended_minutes_ago)).isoformat().replace("+00:00", "Z")
-    return EdesyCallDetail(
-        status="completed", endDisposition=end_disposition, turnCount=turn_count, endTime=end_time
-    )
-
-
-async def _post_no_outcome(client: AsyncClient, schedule: CallSchedule, phone: str, transcript: list[dict]):
-    await _post_call_ended(
-        client,
-        schedule.edesy_call_id,
-        phone,
-        None,
-        transcript,
-        end_reason="USER_HANGUP",
-        conversation_id=schedule.edesy_conversation_id,
-        turn_count=0 if transcript is SILENT else 1,
-    )
-
-
-@pytest.mark.asyncio
-async def test_webhook_without_outcome_silent_shows_no_answer_and_waits(client: AsyncClient, business_config):
-    person = await _person()
-    schedule = await _in_progress(person)
-
-    await _post_no_outcome(client, schedule, person.phone_number, SILENT)
-
-    call = await Call.find_one(Call.edesy_call_id == schedule.edesy_call_id)
-    assert call.call_status == "no_answer"
-    assert call.outcome is None
-    assert call.edesy_conversation_id == schedule.edesy_conversation_id
-    refreshed = await CallSchedule.get(schedule.id)
-    assert refreshed.status == "in_progress"
-    assert refreshed.attempt_number == 1
-
-
-@pytest.mark.parametrize(
-    ("purpose", "extra"),
-    [
-        ("admin_scheduled", {}),
-        ("appointment_reminder_day_before", {"requested_by": "system", "appointment_id": "apt-w"}),
-    ],
-)
-@pytest.mark.asyncio
-async def test_webhook_without_outcome_leaves_the_schedule_in_progress(
-    client: AsyncClient, business_config, purpose: str, extra: dict
-):
-    person = await _person()
-    schedule = await _in_progress(person, call_purpose=purpose, **extra)
-
-    await _post_no_outcome(client, schedule, person.phone_number, SPOKE)
-
-    call = await Call.find_one(Call.edesy_call_id == schedule.edesy_call_id)
-    assert call.call_status == "answered"
-    assert call.outcome is None
-    assert (await CallSchedule.get(schedule.id)).status == "in_progress"
-
-
-@pytest.mark.asyncio
-async def test_check_retries_a_silent_no_decision_after_a_webhook_without_outcome(
-    client: AsyncClient, business_config
-):
-    """The real case from 9 Dec: silent pick-up, webhook with no Outcome, Edesy says No Decision."""
-    person = await _person()
-    schedule = await _in_progress(person)
-    await _post_no_outcome(client, schedule, person.phone_number, SILENT)
-
-    with patch(GET_CALL, AsyncMock(return_value=_completed("NO_DECISION", turn_count=0))):
-        assert await check_in_progress_calls_once() == 1
-
-    call = await Call.find_one(Call.edesy_call_id == schedule.edesy_call_id)
-    assert call.call_status == "no_answer"
-    assert call.outcome == "no_decision"
-    refreshed = await CallSchedule.get(schedule.id)
-    assert refreshed.status == "pending"
-    assert refreshed.attempt_number == 2
-
-
-@pytest.mark.asyncio
-async def test_check_marks_a_silent_no_decision_on_the_last_attempt_no_response(business_config):
-    person = await _person()
-    schedule = await _in_progress(person, attempt_number=3)
-
-    with patch(GET_CALL, AsyncMock(return_value=_completed("NO_DECISION", turn_count=0))):
-        assert await check_in_progress_calls_once() == 1
-
-    refreshed = await CallSchedule.get(schedule.id)
-    assert refreshed.status == "no_response"
-    assert refreshed.attempt_number == 3
-
-
-@pytest.mark.parametrize(
-    ("disposition", "turn_count", "schedule_status", "call_status", "outcome"),
-    [
-        ("NO_DECISION", 1, "completed", "answered", "no_decision"),
-        ("SUCCESS", 4, "completed", "answered", "success"),
-        ("CALLBACK_SCHEDULED", 2, "completed", "busy", "callback_requested"),
-        ("VOICEMAIL", 1, "pending", "no_answer", "voicemail"),
-        ("BUSY", 0, "pending", "line_busy", "busy"),
-    ],
-)
-@pytest.mark.asyncio
-async def test_check_applies_edesy_outcome_to_schedule_and_call(
-    client: AsyncClient,
-    business_config,
-    disposition: str,
-    turn_count: int,
-    schedule_status: str,
-    call_status: str,
-    outcome: str,
-):
-    person = await _person()
-    schedule = await _in_progress(person)
-    await _post_no_outcome(client, schedule, person.phone_number, SPOKE if turn_count else SILENT)
-
-    with patch(GET_CALL, AsyncMock(return_value=_completed(disposition, turn_count=turn_count))):
-        assert await check_in_progress_calls_once() == 1
-
-    call = await Call.find_one(Call.edesy_call_id == schedule.edesy_call_id)
-    assert call.call_status == call_status
-    assert call.outcome == outcome
-    assert (await CallSchedule.get(schedule.id)).status == schedule_status
-
-
-@pytest.mark.asyncio
-async def test_check_completes_a_silent_reminder(business_config):
-    person = await _person()
-    schedule = await _in_progress(
-        person, call_purpose="appointment_reminder_morning", requested_by="system", appointment_id="apt-z"
-    )
-
-    with patch(GET_CALL, AsyncMock(return_value=_completed("NO_DECISION", turn_count=0))):
-        assert await check_in_progress_calls_once() == 1
-
-    refreshed = await CallSchedule.get(schedule.id)
-    assert refreshed.status == "completed"
-    assert refreshed.attempt_number == 1
-
-
-@pytest.mark.asyncio
-async def test_check_waits_for_edesy_outcome_for_up_to_10_minutes(client: AsyncClient, business_config):
-    person = await _person()
-    schedule = await _in_progress(person)
-    await _post_no_outcome(client, schedule, person.phone_number, SILENT)
-
-    with patch(GET_CALL, AsyncMock(return_value=_completed(None, turn_count=0, ended_minutes_ago=9))):
-        assert await check_in_progress_calls_once() == 0
-
-    assert (await CallSchedule.get(schedule.id)).status == "in_progress"
-
-
-@pytest.mark.parametrize(
-    ("turn_count", "schedule_status", "attempt"),
-    [(0, "pending", 2), (3, "completed", 1), (None, "pending", 2)],
-)
-@pytest.mark.asyncio
-async def test_check_decides_by_silence_when_edesy_has_no_outcome_after_10_minutes(
-    client: AsyncClient, business_config, turn_count, schedule_status: str, attempt: int
-):
-    """turnCount None -> falls back to our saved transcript (silent here)."""
-    person = await _person()
-    schedule = await _in_progress(person)
-    await _post_no_outcome(client, schedule, person.phone_number, SPOKE if turn_count else SILENT)
-
-    with patch(
-        GET_CALL, AsyncMock(return_value=_completed(None, turn_count=turn_count, ended_minutes_ago=11))
-    ):
-        assert await check_in_progress_calls_once() == 1
-
-    refreshed = await CallSchedule.get(schedule.id)
-    assert refreshed.status == schedule_status
-    assert refreshed.attempt_number == attempt
-    call = await Call.find_one(Call.edesy_call_id == schedule.edesy_call_id)
-    assert call.outcome is None
-    assert call.call_status == ("answered" if turn_count else "no_answer")
-
-
-@pytest.mark.asyncio
-async def test_check_applies_the_rules_when_no_webhook_ever_arrived(business_config):
-    person = await _person()
-    schedule = await _in_progress(person)
-
-    with patch(GET_CALL, AsyncMock(return_value=_completed("NO_DECISION", turn_count=0))):
-        assert await check_in_progress_calls_once() == 1
-
-    refreshed = await CallSchedule.get(schedule.id)
-    assert refreshed.status == "pending"
-    assert refreshed.attempt_number == 2
-    assert await Call.find_one(Call.edesy_call_id == schedule.edesy_call_id) is None
-
-
-@pytest.mark.asyncio
-async def test_late_webhook_after_the_check_settled_a_silent_call_does_not_count_twice(
-    client: AsyncClient, business_config
-):
-    person = await _person()
-    schedule = await _in_progress(person)
-    with patch(GET_CALL, AsyncMock(return_value=_completed("NO_DECISION", turn_count=0))):
-        assert await check_in_progress_calls_once() == 1
-
-    # Late webhook — with or without an Outcome, the attempt was already counted.
-    await _post_no_outcome(client, schedule, person.phone_number, SILENT)
-    await _post_call_ended(client, schedule.edesy_call_id, person.phone_number, "NO_DECISION", SILENT)
-
-    refreshed = await CallSchedule.get(schedule.id)
-    assert refreshed.status == "pending"
-    assert refreshed.attempt_number == 2
-    assert (await Call.find_one(Call.edesy_call_id == schedule.edesy_call_id)).call_status == "no_answer"
-
-
-@pytest.mark.asyncio
-async def test_backfill_fills_a_missing_outcome_from_edesy(business_config):
+async def test_backfill_fills_a_missing_outcome_from_the_attempts_list(business_config, fake_sarvam):
     person = await _person()
     waiting = Call(
         person_id=str(person.id),
         call_type="outbound_admin_scheduled",
         direction="outbound",
         call_status="no_answer",
-        edesy_call_id="sid-out-1",
-        edesy_conversation_id="conv-out-1",
-        recording_url="https://rec/x",
+        provider="sarvam",
+        provider_call_id="attempt-bf-1",
+        provider_conversation_id="20261215/bf-1",
+        transcript="agent: Hello?",
     )
     still_empty = Call(
         person_id=str(person.id),
         call_type="outbound_admin_scheduled",
         direction="outbound",
         call_status="answered",
-        edesy_call_id="sid-out-2",
-        edesy_conversation_id="conv-out-2",
-        recording_url="https://rec/y",
+        provider="sarvam",
+        provider_call_id="attempt-bf-2",
+        provider_conversation_id="20261215/bf-2",
+        transcript="agent: Hello\nuser: Hi",
     )
     await waiting.insert()
     await still_empty.insert()
+    fake_sarvam.attempts["attempt-bf-1"] = Attempt(
+        attempt_id="attempt-bf-1", connectivity_status="connected", agent_variables={"disposition": "NO_DECISION"}
+    )
+    fake_sarvam.attempts["attempt-bf-2"] = Attempt(
+        attempt_id="attempt-bf-2", connectivity_status="connected", agent_variables={}
+    )
 
-    details = {"conv-out-1": _completed("NO_DECISION", turn_count=0), "conv-out-2": _completed(None)}
-    get_call = AsyncMock(side_effect=lambda conv: details[conv])
-    with patch(BACKFILL_GET_CALL, get_call), patch(BACKFILL_LIST_CALLS, AsyncMock(return_value=[])):
-        await backfill_missing_recordings_once()
+    await backfill_missing_recordings_once()
 
     filled = await Call.get(waiting.id)
     assert filled.outcome == "no_decision"

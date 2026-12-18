@@ -1,6 +1,6 @@
 from datetime import UTC, datetime
 
-from app.integrations.edesy.prompts.call_variables import (
+from app.integrations.sarvam.variables import (
     build_web_enquiry_variables,
     web_enquiry_intro,
 )

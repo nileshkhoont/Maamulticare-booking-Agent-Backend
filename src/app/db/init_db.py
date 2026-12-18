@@ -40,6 +40,8 @@ CALL_SCHEDULES_VALIDATOR = {
             },
             "requested_by": {"enum": ["admin", "system", "person"]},
             "status": {"enum": ["pending", "in_progress", "completed", "missed", "no_response", "cancelled"]},
+            # Voice platform of the latest attempt (migrated rows: edesy; new rows: sarvam).
+            "provider": {"enum": ["edesy", "sarvam", None]},
         },
     }
 }
@@ -55,6 +57,7 @@ CALLS_VALIDATOR = {
             },
             "direction": {"enum": ["inbound", "outbound"]},
             "call_status": {"enum": ["answered", "missed", "failed", "busy", "no_answer", "line_busy"]},
+            "provider": {"enum": ["edesy", "sarvam", None]},
             "outcome": {
                 "enum": [
                     "success",

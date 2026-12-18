@@ -1,7 +1,7 @@
 """Safety-net sweep for call_schedules stuck `in_progress` past a reasonable window — the backup
-for when neither Edesy's webhook (connected calls) nor workers/tasks/call_status_check_task.py
-(calls that never connected) settled the row: delivery failure, Edesy lookup errors, a call Edesy
-reports as completed but whose webhook never came, ... A stuck entry counts as a not-connected
+for when neither Sarvam's webhook nor workers/tasks/call_status_check_task.py settled the row:
+delivery failure, Sarvam lookup errors, a placement whose result was never confirmed
+(outbound_call_task.py), ... A stuck entry counts as a not-connected
 attempt: admin-scheduled, callback and web-enquiry calls with attempts left are re-queued for a
 retry, everything else is marked `missed` (see call_schedule_repository.retry_or_finalize).
 

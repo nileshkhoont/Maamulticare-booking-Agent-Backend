@@ -1,47 +1,51 @@
-"""Per-call template variables sent alongside `context` on outbound `place_call` requests, for
-Vani's dashboard-level prompt substitution (Agent editor -> Agent Instructions -> Variables). The
-`variables` field name is confirmed correct against Edesy's own API docs
-(edesy.in/docs/voice-agent/api/trigger-call).
+"""Per-call input variables sent as `agent_variables` on Sarvam's Instant Outbound request (moved
+from integrations/edesy/prompts/ in the Sarvam switch, same keys as before plus call_ref). The
+agent prompts reference them as input variables.
 
-CONFIRMED LIVE 2026-10-16 (real call, schedule 6ad2089bcf8e52bc755d6926): the AGENT PROMPT TEXT
-must reference these with SINGLE curly braces (e.g. "{person_name}"), not double
-("{{person_name}}") — Edesy's docs example uses single braces, and a real call sent
-variables={"person_name": "Harsh", "previous_appointment_status": "upcoming", ...} correctly, but
-the agent greeted with a nameless, Step-1-style generic opener instead of using the name or
-routing into the "has an upcoming appointment" branch — i.e. the substitution silently failed
-because the prompt's placeholders were double-braced. This Python dict's own key names are
-unaffected (they're plain dict keys, read by Edesy regardless of brace style) — only the Agent
-Instructions prompt TEXT in Edesy's dashboard needed the brace fix.
+Two variables every outbound call carries, used by the agent's tools rather than spoken:
+- phone_number: the number this call is on — the tools send it so the backend knows the caller
+  (Sarvam's own "User Identifier" is only filled on inbound calls).
+- call_ref: the call_schedules id of this call — the tools send it back so the backend can tie a
+  booking / confirmation to the exact scheduled call (agent_tools._resolve_person_for_call).
 
 The upcoming/expired decision is computed here, in UTC-aware Python, rather than left to the LLM —
 language models have no reliable notion of "today's date" mid-conversation, so doing date math in
-the prompt would be guesswork. This mirrors render_admin_instructions_context's approach of
-pre-rendering call-specific text server-side instead of asking the agent to derive it.
+the prompt would be guesswork.
 
-Since 2026-12-10 the main agent also gets the same identify_person-equivalent fields the web-enquiry
-agent already had (has_active_appointment, appointment_id, upcoming_appointments with real
-appointment_ids, ...). The agent prompt's Step 0 uses them on outbound calls instead of calling
-identify_person at the start, so the caller is greeted by name with no tool wait; inbound calls
-(no variables) still call identify_person. They're computed right before the call is placed, so
-they're seconds old when the call is answered — and reschedule/cancel tools re-check the real
-appointment on the backend anyway.
+The main and web-enquiry agents also get the identify_person-equivalent fields
+(has_active_appointment, appointment_id, upcoming_appointments with real appointment_ids, ...), so
+on outbound calls they greet the caller by name with no tool wait; inbound calls (no variables)
+still call identify_person. They're computed right before the call is placed — and
+reschedule/cancel tools re-check the real appointment on the backend anyway.
+
+Sarvam refuses a call (422) that sends a variable the agent doesn't declare, so each builder sends
+only what its agent declares: appointment_datetime and upcoming_appointments_count are declared (and
+used in the prompt) by the web-enquiry agent only, never by the main agent.
 """
 
 import json
 import re
+from datetime import datetime
 
 from app.models.appointment import Appointment
 from app.models.person import Person
 from app.models.web_enquiry import WebEnquiry
-from app.utils.datetime_utils import format_ist_human
+from app.utils.datetime_utils import (
+    BUSINESS_TIMEZONE,
+    ensure_utc,
+    format_ist_human,
+    format_ist_time,
+)
 
 
 def build_call_variables(
     person: Person,
     upcoming_appointments: list[Appointment],
     last_expired_appointment: Appointment | None = None,
+    call_ref: str = "",
 ) -> dict[str, str]:
-    """upcoming_appointments: every active appointment still in the future (see
+    """call_ref: this call's call_schedules id (see the module docstring).
+    upcoming_appointments: every active appointment still in the future (see
     appointment_repository.list_upcoming_for_person) — pass [] if there are none.
     last_expired_appointment: only consulted when upcoming_appointments is empty; the caller's
     most recent past appointment, if any (e.g. from appointment_repository.get_active_for_person,
@@ -64,6 +68,7 @@ def build_call_variables(
     variables = {
         "person_name": person.full_name or "",
         "phone_number": person.phone_number,
+        "call_ref": call_ref,
         "previous_appointment_status": previous_status,
         "previous_appointment_datetime_ist": previous_datetime_ist,
     }
@@ -77,6 +82,7 @@ def _identify_person_variables(
 ) -> dict[str, str]:
     """The same fields the identify_person tool returns, as plain strings, so the agent can skip
     that tool call at the start of an outbound call (both the main and the web-enquiry agent).
+    The web-enquiry agent also gets _web_enquiry_appointment_variables (see the module docstring).
     """
     most_recently_booked = (
         max(upcoming_appointments, key=lambda a: a.created_at) if upcoming_appointments else None
@@ -85,9 +91,6 @@ def _identify_person_variables(
     return {
         "has_active_appointment": "true" if upcoming_appointments else "false",
         "appointment_id": str(most_recently_booked.id) if most_recently_booked else "",
-        "appointment_datetime": (
-            most_recently_booked.appointment_datetime.isoformat() if most_recently_booked else ""
-        ),
         "appointment_datetime_ist": (
             format_ist_human(most_recently_booked.appointment_datetime) if most_recently_booked else ""
         ),
@@ -96,7 +99,6 @@ def _identify_person_variables(
             if not upcoming_appointments and last_expired_appointment is not None
             else ""
         ),
-        "upcoming_appointments_count": str(len(sorted_upcoming)),
         "upcoming_appointments": json.dumps(
             [
                 {
@@ -107,6 +109,19 @@ def _identify_person_variables(
                 for a in sorted_upcoming
             ]
         ),
+    }
+
+
+def _web_enquiry_appointment_variables(upcoming_appointments: list[Appointment]) -> dict[str, str]:
+    """The two appointment fields only the web-enquiry agent declares (see the module docstring)."""
+    most_recently_booked = (
+        max(upcoming_appointments, key=lambda a: a.created_at) if upcoming_appointments else None
+    )
+    return {
+        "appointment_datetime": (
+            most_recently_booked.appointment_datetime.isoformat() if most_recently_booked else ""
+        ),
+        "upcoming_appointments_count": str(len(upcoming_appointments)),
     }
 
 
@@ -187,8 +202,8 @@ def _empty_web_enquiry_variables() -> dict[str, str]:
 def build_web_enquiry_variables(enquiry: WebEnquiry | None) -> dict[str, str]:
     """Variables for the dedicated web-enquiry agent (call_purpose web_enquiry).
 
-    Every key is always present (empty "" / "0" / "false" when null in MongoDB) so Edesy never
-    falls back to a dashboard default or leaves an unrendered {token} in the prompt.
+    Every key is always present (empty "" / "0" / "false" when null in MongoDB) so the agent never
+    falls back to a dashboard default or leaves an unrendered variable in the prompt.
     """
     variables = _empty_web_enquiry_variables()
     if enquiry is None:
@@ -250,13 +265,17 @@ def build_web_enquiry_call_variables(
     upcoming_appointments: list[Appointment],
     last_expired_appointment: Appointment | None = None,
     enquiry: WebEnquiry | None = None,
+    call_ref: str = "",
 ) -> dict[str, str]:
     """Full variable payload for the dedicated web-enquiry agent (no identify_person call needed).
 
     Base call variables (which include the identify_person-equivalent appointment fields) plus all
     web_enquiry_* form fields. Uses enquiry.full_name as person_name when available.
     """
-    variables = build_call_variables(person, upcoming_appointments, last_expired_appointment)
+    variables = build_call_variables(
+        person, upcoming_appointments, last_expired_appointment, call_ref=call_ref
+    )
+    variables.update(_web_enquiry_appointment_variables(upcoming_appointments))
     if enquiry is not None and enquiry.full_name:
         variables["person_name"] = _clean_text(enquiry.full_name, 100)
 
@@ -272,8 +291,50 @@ def web_enquiry_intro(topic: str) -> str:
     return "Tame amaari website par request mokli hati."
 
 
+def build_reminder_variables(
+    person: Person,
+    reminder_type: str,  # "day_before" | "morning"
+    appointment_datetime: datetime,
+    appointment_id: str,
+    appointment_datetime_utc: datetime,
+    call_ref: str = "",
+) -> dict[str, str]:
+    ist = ensure_utc(appointment_datetime).astimezone(BUSINESS_TIMEZONE)
+    appointment_date_ist = ist.strftime("%d %B %Y").lstrip("0")
+    return {
+        "person_name": person.full_name or "",
+        "phone_number": person.phone_number or "",
+        "call_ref": call_ref,
+        "reminder_type": reminder_type,
+        "appointment_datetime_ist": format_ist_human(appointment_datetime),
+        "appointment_date_ist": appointment_date_ist,
+        "appointment_time_ist": format_ist_time(appointment_datetime),
+        # Exact values the reminder agent passes to reschedule_appointment / cancel_appointment as
+        # appointment_id and expected_appointment_datetime, so it never has to look the appointment
+        # up via identify_person. appointment_datetime uses the same ISO format identify_person's
+        # upcoming_appointments returns, and comes from the appointment itself (the source of truth
+        # the backend's id/datetime match check compares against), not the schedule's copy.
+        "appointment_id": appointment_id,
+        "appointment_datetime": ensure_utc(appointment_datetime_utc).isoformat(),
+    }
+
+
+def render_admin_instructions_context(admin_instructions: str | None) -> str:
+    """Formats an admin-scheduled call's optional admin instructions as one line of text.
+
+    NOT sent to Sarvam yet: Edesy took these in a per-call `context` field, which Sarvam's Instant
+    Outbound has no equivalent of, and no Sarvam agent defines an input variable for them. Kept
+    here until that is decided (the agent would need an `admin_instructions` variable in its prompt).
+    """
+    if not admin_instructions:
+        return ""
+    return f"Admin instructions for this call: {admin_instructions.strip()}"
+
+
 __all__ = [
     "build_call_variables",
+    "build_reminder_variables",
+    "render_admin_instructions_context",
     "build_web_enquiry_call_variables",
     "build_web_enquiry_variables",
     "web_enquiry_intro",

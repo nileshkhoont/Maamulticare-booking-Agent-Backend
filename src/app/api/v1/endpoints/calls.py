@@ -1,14 +1,19 @@
 from datetime import datetime
 
 from fastapi import APIRouter, Depends, Query
+from fastapi.responses import StreamingResponse
+from starlette.background import BackgroundTask
 
 from app.api.deps import get_current_admin, get_page_params
-from app.core.constants import CallOutcome, CallStatus, CallType
+from app.core.constants import CallOutcome, CallStatus, CallType, VoiceProvider
 from app.core.exceptions import NotFoundError
+from app.integrations.sarvam.apps import app_id_for_call
+from app.integrations.sarvam.client import sarvam_client
 from app.models.admin import Admin
 from app.models.call import Call
 from app.models.person import Person
 from app.repositories.call_repository import call_repository
+from app.repositories.call_schedule_repository import call_schedule_repository
 from app.repositories.person_repository import person_repository
 from app.schemas.call import CallOut
 from app.schemas.common import Page, PageParams
@@ -34,7 +39,9 @@ def _to_out(call: Call, person: Person | None = None) -> CallOut:
         transcript=call.transcript,
         transcript_summary=call.transcript_summary,
         recording_url=call.recording_url,
-        edesy_call_id=call.edesy_call_id,
+        provider=call.provider,
+        provider_call_id=call.provider_call_id,
+        provider_conversation_id=call.provider_conversation_id,
         outcome=call.outcome,
         created_at=call.created_at,
     )
@@ -80,3 +87,30 @@ async def get_call(call_id: str, _: Admin = Depends(get_current_admin)) -> CallO
         raise NotFoundError("Call not found")
     person = await person_repository.get_by_id(call.person_id)
     return _to_out(call, person)
+
+
+@router.get("/{call_id}/recording")
+async def get_call_recording(call_id: str, _: Admin = Depends(get_current_admin)) -> StreamingResponse:
+    """Streams a Sarvam call's recording (WAV) from Sarvam, using our API key — nothing is public
+    and nothing expires (plan D7). Old Edesy calls have no recording here: the frontend plays their
+    stored recording_url instead. 404 when the call has no recording."""
+    call = await call_repository.get_by_id(call_id)
+    if call is None:
+        raise NotFoundError("Call not found")
+    if call.provider != VoiceProvider.sarvam or not call.provider_conversation_id:
+        raise NotFoundError("No recording available for this call")
+
+    schedule = await call_schedule_repository.get_by_id(call.call_schedule_id) if call.call_schedule_id else None
+    app_id = app_id_for_call(call.call_type, schedule.call_purpose if schedule else None)
+    if not app_id:
+        raise NotFoundError("No recording available for this call")
+
+    stream = await sarvam_client.open_recording(app_id, call.provider_conversation_id)
+    if stream is None:
+        raise NotFoundError("No recording available for this call")
+    return StreamingResponse(
+        stream.chunks(),
+        media_type=stream.media_type,
+        headers={"Cache-Control": "private, no-store"},
+        background=BackgroundTask(stream.aclose),
+    )

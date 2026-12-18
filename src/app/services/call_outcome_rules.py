@@ -1,12 +1,11 @@
-"""The rules that turn Edesy's result for a call into what the admin sees — shared by the
-call.ended webhook (services/call_service.py) and the 1-minute status check
+"""The rules that turn a call's result into what the admin sees — shared by the Sarvam webhook
+handlers (services/sarvam_call_service.py) and the fallback status check
 (workers/tasks/call_status_check_task.py), so both always decide the same way.
 
-Edesy's "Outcome" (its `endDisposition`, the same value the webhook sends as
-outcome.disposition) is only in the webhook when the AI ended the call after a conversation. For a
-call where the person stayed silent or hung up, the webhook carries just {"status": "completed"}
-and Edesy fills the Outcome in afterwards — confirmed against real webhooks 2026-12-09. That's why
-the 1-minute check reads it from Edesy's API for those calls.
+Two inputs:
+- the call's connectivity status from Sarvam (connected / no_answer / busy / failed), and
+- for a connected call, the agent's `disposition` output variable. The Sarvam agents fill it with
+  the same values the Edesy agents used (plan D4), so the table below is unchanged.
 """
 
 from typing import Literal
@@ -22,7 +21,7 @@ AGENT_SPEAKERS = {"agent", "assistant", "bot", "ai", "system"}
 
 
 def norm(value: str | None) -> str:
-    """Edesy values compared as UPPER_SNAKE_CASE ("no decision", "no-decision" -> NO_DECISION)."""
+    """Values compared as UPPER_SNAKE_CASE ("no decision", "no-decision" -> NO_DECISION)."""
     return (value or "").strip().upper().replace(" ", "_").replace("-", "_")
 
 
@@ -30,9 +29,10 @@ def is_patient_speaker(speaker: str | None) -> bool:
     return (speaker or "").strip().lower() not in AGENT_SPEAKERS
 
 
-# Values from Edesy's dispositions reference plus the two seen in our own data but not documented
-# there (NO_RESPONSE, MAX_DURATION). Anything else (CUSTOM, or a value Edesy adds later) is stored
-# as `other` and logged as edesy_unmapped_disposition so it can be given its own label.
+# Every disposition value the agents send (main/web: SUCCESS ... DO_NOT_CALL; reminders:
+# APPOINTMENT_CONFIRMED ... NO_ACTION), plus older values kept so the mapping of migrated Edesy data
+# stays explainable. Anything else is stored as `other` and logged as unmapped_disposition so it can
+# be given its own label.
 DISPOSITION_TO_OUTCOME: dict[str, CallOutcome] = {
     "SUCCESS": CallOutcome.success,
     "COMPLETED": CallOutcome.success,
@@ -73,6 +73,21 @@ NOT_REACHED_DISPOSITIONS: dict[str, CallStatus] = {
 }
 SILENT_DISPOSITIONS = {"NO_DECISION", "NO_RESPONSE"}
 
+# Sarvam's connectivity status for a call attempt (outbound webhook `status`, attempts list
+# `connectivity_status`) -> the Calls-page status. Everything but "connected" means the call never
+# connected, so nobody was reached.
+CONNECTED = "connected"
+NOT_CONNECTED_STATUSES: dict[str, CallStatus] = {
+    "no_answer": CallStatus.no_answer,
+    "busy": CallStatus.line_busy,
+    "failed": CallStatus.failed,
+}
+
+
+def connectivity_call_status(status: str | None) -> CallStatus | None:
+    """Calls-page status for a call that never connected, None for a connected (or unknown) one."""
+    return NOT_CONNECTED_STATUSES.get((status or "").strip().lower())
+
 
 def map_outcome(disposition: str | None) -> CallOutcome | None:
     key = norm(disposition)
@@ -80,7 +95,7 @@ def map_outcome(disposition: str | None) -> CallOutcome | None:
         return None
     mapped = DISPOSITION_TO_OUTCOME.get(key)
     if mapped is None:
-        logger.info("edesy_unmapped_disposition", disposition=disposition)
+        logger.info("unmapped_disposition", disposition=disposition)
         return CallOutcome.other
     return mapped
 

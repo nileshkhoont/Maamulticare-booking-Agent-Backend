@@ -273,7 +273,7 @@ async def test_cancel_appointment_via_fallback_to_active_appointment(
 async def test_cancel_appointment_ignores_unresolved_template_reason(
     client: AsyncClient, business_config: BusinessConfig
 ):
-    """Regression test for the 2026-09-22 root cause: Edesy posts an *unfilled* optional Custom
+    """Regression test for the 2026-09-22 root cause: the platform posts an *unfilled* optional Custom
     Function parameter as the literal token rather than omitting the key, so appointment
     6ab231d28faf632c4b6b04b4 was really stored with notes "Cancelled: {{reason}}". That's the same
     mechanism that corrupted a Person's full_name — so no `{{...}}` token may ever be persisted,
@@ -685,7 +685,7 @@ async def test_reschedule_appointment_ignores_unresolved_placeholder_expected_da
     client: AsyncClient, business_config: BusinessConfig
 ):
     """When there's only one appointment (no disambiguation needed), the agent legitimately has
-    no reason to fill expected_appointment_datetime — Edesy then posts the literal unrendered
+    no reason to fill expected_appointment_datetime — the platform then posts the literal unrendered
     token, which must be treated as "not provided", never as a 422 or a real mismatch.
     """
     booked = await client.post(
@@ -815,11 +815,11 @@ async def test_log_callback_request_still_rejects_a_past_time(
 
 
 @pytest.mark.asyncio
-async def test_outbound_call_ignores_spoofed_phone_number_when_edesy_call_id_matches_schedule(
+async def test_outbound_call_ignores_spoofed_phone_number_when_call_ref_matches_schedule(
     client: AsyncClient, business_config: BusinessConfig
 ):
     """Regression test for the phone-number spoofing concern: on an outbound call, identity must
-    be resolved from the verified call_schedule (edesy_call_id), never from whatever phone_number
+    be resolved from the verified call_schedule (call_ref), never from whatever phone_number
     a tool call carries. A caller claiming to be someone else's number — or a misconfigured
     dashboard that lets the LLM fill in phone_number itself — must not be able to reach a
     different person's appointment.
@@ -832,7 +832,8 @@ async def test_outbound_call_ignores_spoofed_phone_number_when_edesy_call_id_mat
         call_purpose="admin_scheduled",
         requested_by="admin",
         status="in_progress",
-        edesy_call_id="sid-spoof-test-1",
+        provider="sarvam",
+        provider_call_id="attempt-spoof-test-1",
     )
     await schedule.insert()
 
@@ -841,7 +842,7 @@ async def test_outbound_call_ignores_spoofed_phone_number_when_edesy_call_id_mat
         json={
             "phone_number": "+15551110001",
             "requested_datetime": _next_monday_9am(),
-            "edesy_call_id": "sid-spoof-test-1",
+            "call_ref": str(schedule.id),
         },
         headers=TOOL_HEADERS,
     )
@@ -854,7 +855,7 @@ async def test_outbound_call_ignores_spoofed_phone_number_when_edesy_call_id_mat
         json={
             "phone_number": "+15559998888",
             "appointment_id": appointment_id,
-            "edesy_call_id": "sid-spoof-test-1",
+            "call_ref": str(schedule.id),
         },
         headers=TOOL_HEADERS,
     )
@@ -882,13 +883,14 @@ async def test_outbound_identify_person_ignores_spoofed_phone_number(
         call_purpose="admin_scheduled",
         requested_by="admin",
         status="in_progress",
-        edesy_call_id="sid-spoof-test-2",
+        provider="sarvam",
+        provider_call_id="attempt-spoof-test-2",
     )
     await schedule.insert()
 
     response = await client.post(
         "/api/v1/agent-tools/identify-person",
-        json={"phone_number": "+15559997777", "edesy_call_id": "sid-spoof-test-2"},
+        json={"phone_number": "+15559997777", "call_ref": str(schedule.id)},
         headers=TOOL_HEADERS,
     )
     data = response.json()["data"]
@@ -913,16 +915,16 @@ async def _make_appointment_for_identify_test(person: Person, requested_datetime
 async def test_inbound_call_has_no_schedule_so_phone_number_is_still_trusted(
     client: AsyncClient, business_config: BusinessConfig
 ):
-    """No call_schedule exists for inbound calls (Edesy never sends a call.started webhook), so
-    there's nothing to verify against — the fallback to phone_number-based lookup must still work
-    normally, unaffected by the edesy_call_id cross-check.
+    """No call_schedule exists for inbound calls, so there's nothing to verify against — the
+    fallback to phone_number-based lookup must still work normally, unaffected by a call_ref that
+    names no schedule.
     """
     response = await client.post(
         "/api/v1/agent-tools/identify-person",
         json={
             "phone_number": "+15551110099",
             "full_name": "Inbound Caller",
-            "edesy_call_id": "sid-genuinely-inbound-no-schedule",
+            "call_ref": "not-a-schedule-id",
         },
         headers=TOOL_HEADERS,
     )
@@ -1008,26 +1010,26 @@ async def test_log_callback_request_past_time_error_includes_current_time(
 
 @pytest.mark.asyncio
 async def test_booking_source_follows_call_direction(client: AsyncClient, business_config: BusinessConfig):
-    """An appointment the agent books during a call WE placed (edesy_call_id matches a
+    """An appointment the agent books during a call WE placed (call_ref names a
     call_schedules row) is "admin_scheduled_call"; one booked on an inbound call stays
     "inbound_call". It used to be hardcoded "inbound_call" for both.
     """
     outbound_person = Person(phone_number="+15557770001", full_name="Outbound Person")
     await outbound_person.insert()
-    await CallSchedule(
+    outbound_schedule = CallSchedule(
         person_id=str(outbound_person.id),
         scheduled_at=datetime.now(UTC),
         call_purpose="admin_scheduled",
         requested_by="admin",
         status="in_progress",
-        edesy_call_id="sid-source-outbound",
-    ).insert()
+    )
+    await outbound_schedule.insert()
 
     out = await client.post(
         "/api/v1/agent-tools/book-appointment",
         json={
             "phone_number": "+15557770001",
-            "edesy_call_id": "sid-source-outbound",
+            "call_ref": str(outbound_schedule.id),
             "requested_datetime": _next_monday_9am(),
         },
         headers=TOOL_HEADERS,
@@ -1039,10 +1041,187 @@ async def test_booking_source_follows_call_direction(client: AsyncClient, busine
         "/api/v1/agent-tools/book-appointment",
         json={
             "phone_number": "+15557770002",
-            "edesy_call_id": "sid-source-inbound",
+            "call_ref": "",
             "requested_datetime": _next_tuesday_10am(),
         },
         headers=TOOL_HEADERS,
     )
     assert inbound.json()["success"] is True
     assert (await Appointment.get(inbound.json()["data"]["appointment_id"])).booking_source == "inbound_call"
+
+
+@pytest.mark.asyncio
+async def test_book_on_inbound_call_stores_interaction_id_as_pending_call_ref(
+    client: AsyncClient, business_config: BusinessConfig
+):
+    """Main agent on an inbound call: call_ref is empty, interaction_id is Sarvam's Interaction ID.
+    The booking keeps the Interaction ID so the after-call webhook can link it to the call."""
+    response = await client.post(
+        "/api/v1/agent-tools/book-appointment",
+        json={
+            "phone_number": "+919510211376",
+            "call_ref": "",
+            "interaction_id": "20261215/inbound-abc",
+            "requested_datetime": _next_monday_9am(),
+        },
+        headers=TOOL_HEADERS,
+    )
+    assert response.json()["success"] is True
+    appointment = await Appointment.get(response.json()["data"]["appointment_id"])
+    assert appointment.pending_call_ref == "20261215/inbound-abc"
+    assert appointment.booking_source == "inbound_call"
+
+
+@pytest.mark.asyncio
+async def test_book_on_outbound_call_stores_call_ref_as_pending_call_ref(
+    client: AsyncClient, business_config: BusinessConfig
+):
+    person = Person(phone_number="+919510211376", full_name="Test Patient")
+    await person.insert()
+    schedule = CallSchedule(
+        person_id=str(person.id),
+        scheduled_at=datetime.now(UTC),
+        call_purpose="admin_scheduled",
+        requested_by="admin",
+        status="in_progress",
+    )
+    await schedule.insert()
+    response = await client.post(
+        "/api/v1/agent-tools/book-appointment",
+        json={
+            "phone_number": "+919510211376",
+            "call_ref": str(schedule.id),
+            "requested_datetime": _next_monday_9am(),
+        },
+        headers=TOOL_HEADERS,
+    )
+    appointment = await Appointment.get(response.json()["data"]["appointment_id"])
+    assert appointment.pending_call_ref == str(schedule.id)
+    assert appointment.booking_source == "admin_scheduled_call"
+
+
+@pytest.mark.asyncio
+async def test_interaction_id_resolves_person_of_recorded_call(
+    client: AsyncClient, business_config: BusinessConfig
+):
+    """No call_ref: the Interaction ID of a call already recorded decides the person, not the
+    phone_number the tool sent."""
+    from app.models.call import Call
+
+    owner = Person(phone_number="+917600181441", full_name="Call Owner")
+    await owner.insert()
+    await Call(
+        person_id=str(owner.id),
+        call_type="inbound",
+        direction="inbound",
+        call_status="answered",
+        provider="sarvam",
+        provider_conversation_id="20261215/known-call",
+    ).insert()
+
+    response = await client.post(
+        "/api/v1/agent-tools/identify-person",
+        json={"phone_number": "+919510211376", "interaction_id": "20261215/known-call"},
+        headers=TOOL_HEADERS,
+    )
+    assert response.json()["data"]["person_id"] == str(owner.id)
+    assert await Person.find_one(Person.phone_number == "+919510211376") is None
+
+
+@pytest.mark.asyncio
+async def test_unknown_call_ref_and_interaction_id_fall_back_to_phone(
+    client: AsyncClient, business_config: BusinessConfig
+):
+    response = await client.post(
+        "/api/v1/agent-tools/identify-person",
+        json={
+            "phone_number": "+919510211376",
+            "full_name": "Phone Fallback",
+            "call_ref": "",
+            "interaction_id": "20261215/never-recorded",
+        },
+        headers=TOOL_HEADERS,
+    )
+    person = await Person.find_one(Person.phone_number == "+919510211376")
+    assert person is not None
+    assert response.json()["data"]["person_id"] == str(person.id)
+
+
+@pytest.mark.asyncio
+async def test_sarvam_user_identifier_format_matches_existing_person(
+    client: AsyncClient, business_config: BusinessConfig
+):
+    """Sarvam's User Identifier arrives as 0 + 10 digits ("07600181441") — it must find the
+    person stored as +917600181441, not create a second one."""
+    existing = Person(phone_number="+917600181441", full_name="Existing Patient")
+    await existing.insert()
+    response = await client.post(
+        "/api/v1/agent-tools/identify-person",
+        json={"phone_number": "07600181441", "full_name": "none"},
+        headers=TOOL_HEADERS,
+    )
+    assert response.json()["data"]["person_id"] == str(existing.id)
+    assert await Person.find(Person.phone_number == "+917600181441").count() == 1
+
+
+BROWSER_TEST_IDENTIFIER = "tester@example.com"  # what Sarvam sends as User Identifier on a browser test
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "extra"),
+    [
+        ("identify-person", {"full_name": "Tester"}),
+        ("book-appointment", {"requested_datetime": "2030-01-07T09:00:00"}),
+        (
+            "reschedule-appointment",
+            {"appointment_id": "6b0000000000000000000001", "new_appointment_datetime": "2030-01-08T10:00:00"},
+        ),
+        ("cancel-appointment", {}),
+        ("log-callback-request", {"minutes_from_now": 10}),
+    ],
+)
+async def test_tools_refuse_a_caller_identifier_that_is_not_a_phone_number(
+    client: AsyncClient, business_config: BusinessConfig, path: str, extra: dict
+):
+    """2026-12-15: a Sarvam browser test sends the dashboard user's login email as the caller's
+    "phone number". No Person may be created or touched from it, and the agent gets success: false."""
+    response = await client.post(
+        f"/api/v1/agent-tools/{path}",
+        json={"phone_number": BROWSER_TEST_IDENTIFIER, "interaction_id": "20261215/test", **extra},
+        headers=TOOL_HEADERS,
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["success"] is False
+    assert "no caller phone number" in body["message"]
+    assert await Person.find_all().count() == 0
+    assert await Appointment.find_all().count() == 0
+    assert await CallSchedule.find_all().count() == 0
+
+
+@pytest.mark.asyncio
+async def test_outbound_call_ref_still_works_when_the_identifier_is_not_a_phone_number(
+    client: AsyncClient, business_config: BusinessConfig
+):
+    """call_ref (a call WE placed) decides the patient before the phone number is ever consulted,
+    so it keeps working even when the identifier isn't a phone number."""
+    person = Person(phone_number="+15557770009", full_name="Scheduled Person")
+    await person.insert()
+    schedule = CallSchedule(
+        person_id=str(person.id),
+        scheduled_at=datetime.now(UTC),
+        call_purpose="admin_scheduled",
+        requested_by="admin",
+        status="in_progress",
+    )
+    await schedule.insert()
+
+    response = await client.post(
+        "/api/v1/agent-tools/identify-person",
+        json={"phone_number": BROWSER_TEST_IDENTIFIER, "call_ref": str(schedule.id)},
+        headers=TOOL_HEADERS,
+    )
+    assert response.json()["success"] is True
+    assert response.json()["data"]["person_id"] == str(person.id)
+    assert await Person.find_all().count() == 1

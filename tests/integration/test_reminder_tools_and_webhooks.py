@@ -2,6 +2,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from httpx import AsyncClient
+from tests.sarvam_helpers import outbound_payload, post_outbound_webhook
 
 from app.core.config import settings
 from app.core.constants import (
@@ -20,7 +21,6 @@ from app.models.call_schedule import CallSchedule
 from app.models.person import Person
 
 TOOL_HEADERS = {"X-Tool-Secret": settings.agent_tool_secret}
-WEBHOOK_HEADERS = {"X-Webhook-Secret": settings.edesy_webhook_secret}
 
 
 @pytest.mark.asyncio
@@ -47,7 +47,8 @@ async def test_record_confirmation_night_response_no_status_change(
         call_purpose=CallPurpose.appointment_reminder_day_before,
         requested_by=RequestedBy.system,
         status=CallScheduleStatus.in_progress,
-        edesy_call_id="call-night-123",
+        provider="sarvam",
+        provider_call_id="call-night-123",
         attempt_number=1,
     )
     await sched.insert()
@@ -56,7 +57,7 @@ async def test_record_confirmation_night_response_no_status_change(
         "/api/v1/agent-tools/record-confirmation",
         json={
             "phone_number": "+919876543301",
-            "edesy_call_id": "call-night-123",
+            "call_ref": str(sched.id),
             "response": "confirmed",
         },
         headers=TOOL_HEADERS,
@@ -100,7 +101,8 @@ async def test_record_confirmation_morning_booked_and_rescheduled_to_confirmed(
         call_purpose=CallPurpose.appointment_reminder_morning,
         requested_by=RequestedBy.system,
         status=CallScheduleStatus.in_progress,
-        edesy_call_id="call-morning-booked-1",
+        provider="sarvam",
+        provider_call_id="call-morning-booked-1",
         attempt_number=1,
     )
     await sched_1.insert()
@@ -109,7 +111,7 @@ async def test_record_confirmation_morning_booked_and_rescheduled_to_confirmed(
         "/api/v1/agent-tools/record-confirmation",
         json={
             "phone_number": "+919876543302",
-            "edesy_call_id": "call-morning-booked-1",
+            "call_ref": str(sched_1.id),
             "response": "confirmed",
         },
         headers=TOOL_HEADERS,
@@ -120,7 +122,7 @@ async def test_record_confirmation_morning_booked_and_rescheduled_to_confirmed(
     apt_after_1 = await Appointment.get(apt_booked.id)
     assert apt_after_1.status == AppointmentStatus.confirmed
     assert apt_after_1.confirmed_at is not None
-    assert apt_after_1.confirmed_by_call_id == "call-morning-booked-1"
+    assert apt_after_1.confirmed_by_call_id == str(sched_1.id)
     assert apt_after_1.morning_response == "confirmed"
 
     # Idempotency check: sending confirmation again remains confirmed and succeeds
@@ -128,7 +130,7 @@ async def test_record_confirmation_morning_booked_and_rescheduled_to_confirmed(
         "/api/v1/agent-tools/record-confirmation",
         json={
             "phone_number": "+919876543302",
-            "edesy_call_id": "call-morning-booked-1",
+            "call_ref": str(sched_1.id),
             "response": "confirmed",
         },
         headers=TOOL_HEADERS,
@@ -154,7 +156,8 @@ async def test_record_confirmation_morning_booked_and_rescheduled_to_confirmed(
         call_purpose=CallPurpose.appointment_reminder_morning,
         requested_by=RequestedBy.system,
         status=CallScheduleStatus.in_progress,
-        edesy_call_id="call-morning-resched-2",
+        provider="sarvam",
+        provider_call_id="call-morning-resched-2",
         attempt_number=1,
     )
     await sched_2.insert()
@@ -163,7 +166,7 @@ async def test_record_confirmation_morning_booked_and_rescheduled_to_confirmed(
         "/api/v1/agent-tools/record-confirmation",
         json={
             "phone_number": "+919876543302",
-            "edesy_call_id": "call-morning-resched-2",
+            "call_ref": str(sched_2.id),
             "response": "confirmed",
         },
         headers=TOOL_HEADERS,
@@ -199,7 +202,8 @@ async def test_record_confirmation_wants_cancel_and_cancels_siblings(
         call_purpose=CallPurpose.appointment_reminder_morning,
         requested_by=RequestedBy.system,
         status=CallScheduleStatus.in_progress,
-        edesy_call_id="call-morning-cancel-1",
+        provider="sarvam",
+        provider_call_id="call-morning-cancel-1",
         attempt_number=1,
     )
     await sched_1.insert()
@@ -220,7 +224,7 @@ async def test_record_confirmation_wants_cancel_and_cancels_siblings(
         "/api/v1/agent-tools/record-confirmation",
         json={
             "phone_number": "+919876543303",
-            "edesy_call_id": "call-morning-cancel-1",
+            "call_ref": str(sched_1.id),
             "response": "wants_cancel",
         },
         headers=TOOL_HEADERS,
@@ -263,7 +267,8 @@ async def test_record_confirmation_refused_on_cancelled_or_missing_appointment(
         call_purpose=CallPurpose.appointment_reminder_morning,
         requested_by=RequestedBy.system,
         status=CallScheduleStatus.in_progress,
-        edesy_call_id="call-refused-123",
+        provider="sarvam",
+        provider_call_id="call-refused-123",
         attempt_number=1,
     )
     await sched.insert()
@@ -272,7 +277,7 @@ async def test_record_confirmation_refused_on_cancelled_or_missing_appointment(
         "/api/v1/agent-tools/record-confirmation",
         json={
             "phone_number": "+919876543304",
-            "edesy_call_id": "call-refused-123",
+            "call_ref": str(sched.id),
             "response": "confirmed",
         },
         headers=TOOL_HEADERS,
@@ -306,43 +311,26 @@ async def test_webhook_links_reminder_call_and_sets_schedule_completed(
         call_purpose=CallPurpose.appointment_reminder_day_before,
         requested_by=RequestedBy.system,
         status=CallScheduleStatus.in_progress,
-        edesy_call_id="call-webhook-sid-999",
+        provider="sarvam",
+        provider_call_id="call-webhook-sid-999",
         attempt_number=1,
     )
     await sched.insert()
 
-    webhook_payload = {
-        "event": "call.ended",
-        "timestamp": now.isoformat(),
-        "call": {
-            "callSid": "call-webhook-sid-999",
-            "from": settings.edesy_from_number or "+911122334455",
-            "to": "+919876543305",
-            "status": "completed",
-            "duration": 45,
-            "direction": "outbound",
-        },
-        "agent": {"id": 12345},
-        "outcome": {
-            "status": "completed",
-            "disposition": "SUCCESS",
-            "endReason": "USER_REQUEST",
-        },
-        "transcript": [
-            {"speaker": "agent", "text": "Please confirm.", "timestamp": now.isoformat()},
-            {"speaker": "user", "text": "Yes I confirm.", "timestamp": now.isoformat()},
-        ],
-    }
-
-    resp = await client.post(
-        "/api/v1/webhooks/edesy",
-        json=webhook_payload,
-        headers={"Authorization": f"Bearer {settings.edesy_webhook_secret}"},
+    resp = await post_outbound_webhook(
+        client,
+        outbound_payload(
+            "call-webhook-sid-999",
+            str(sched.id),
+            disposition="SUCCESS",
+            app_id="day-before-app",
+            transcript=[("agent", "Please confirm."), ("user", "Yes I confirm.")],
+        ),
     )
     assert resp.status_code == 200
 
     # Verify Call document
-    call = await Call.find_one(Call.edesy_call_id == "call-webhook-sid-999")
+    call = await Call.find_one(Call.provider_call_id == "call-webhook-sid-999")
     assert call is not None
     assert call.call_type == CallType.outbound_reminder
     assert call.appointment_id == str(apt.id)
@@ -353,3 +341,128 @@ async def test_webhook_links_reminder_call_and_sets_schedule_completed(
     # Verify Schedule status updated to completed
     updated_sched = await CallSchedule.get(sched.id)
     assert updated_sched.status == CallScheduleStatus.completed
+
+
+async def _reminder_in_progress(phone: str, attempt_id: str, purpose=CallPurpose.appointment_reminder_morning):
+    now = datetime.now(UTC)
+    person = Person(full_name="Reminder Check", phone_number=phone)
+    await person.insert()
+    apt = Appointment(
+        person_id=str(person.id),
+        appointment_datetime=now + timedelta(hours=3),
+        status=AppointmentStatus.booked,
+        booking_source="inbound_call",
+    )
+    await apt.insert()
+    sched = CallSchedule(
+        person_id=str(person.id),
+        appointment_id=str(apt.id),
+        appointment_datetime=apt.appointment_datetime,
+        scheduled_at=now,
+        call_purpose=purpose,
+        requested_by=RequestedBy.system,
+        status=CallScheduleStatus.in_progress,
+        provider="sarvam",
+        provider_call_id=attempt_id,
+        attempt_number=1,
+    )
+    await sched.insert()
+    return person, apt, sched
+
+
+@pytest.mark.asyncio
+async def test_confirmed_disposition_stands_when_record_confirmation_saved_it(
+    client: AsyncClient, business_config: BusinessConfig
+):
+    """Reminder disposition check: the agent called record_confirmation during the call, so the
+    APPOINTMENT_CONFIRMED disposition Sarvam reports is kept."""
+    person, apt, sched = await _reminder_in_progress("+919876543306", "attempt-d4-saved")
+    tool = await client.post(
+        "/api/v1/agent-tools/record-confirmation",
+        json={"phone_number": person.phone_number, "call_ref": str(sched.id), "response": "confirmed"},
+        headers=TOOL_HEADERS,
+    )
+    assert tool.json()["success"] is True
+
+    await post_outbound_webhook(
+        client,
+        outbound_payload(
+            "attempt-d4-saved", str(sched.id), disposition="APPOINTMENT_CONFIRMED", app_id="morning-app", duration=60
+        ),
+    )
+
+    call = await Call.find_one(Call.provider_call_id == "attempt-d4-saved")
+    assert call.outcome == CallOutcome.success
+    assert call.call_status == CallStatus.answered
+    assert (await CallSchedule.get(sched.id)).status == CallScheduleStatus.completed
+
+
+@pytest.mark.parametrize("day_before_or_morning", ["day_before", "morning"])
+@pytest.mark.asyncio
+async def test_confirmed_disposition_without_a_saved_confirmation_becomes_no_action(
+    client: AsyncClient, business_config: BusinessConfig, day_before_or_morning: str
+):
+    """Sarvam fills the disposition from the conversation alone: if record_confirmation never saved
+    the reply, the call is not shown as confirmed."""
+    purpose = (
+        CallPurpose.appointment_reminder_day_before
+        if day_before_or_morning == "day_before"
+        else CallPurpose.appointment_reminder_morning
+    )
+    _, apt, sched = await _reminder_in_progress(
+        f"+91987654331{0 if day_before_or_morning == 'day_before' else 1}", f"attempt-d4-{day_before_or_morning}", purpose
+    )
+
+    await post_outbound_webhook(
+        client,
+        outbound_payload(f"attempt-d4-{day_before_or_morning}", str(sched.id), disposition="APPOINTMENT_CONFIRMED"),
+    )
+
+    call = await Call.find_one(Call.provider_call_id == f"attempt-d4-{day_before_or_morning}")
+    assert call.outcome == CallOutcome.no_decision
+    assert call.call_status == CallStatus.answered  # the patient spoke
+    assert (await CallSchedule.get(sched.id)).status == CallScheduleStatus.completed  # reminders never retried here
+    assert (await Appointment.get(apt.id)).status == AppointmentStatus.booked
+
+
+@pytest.mark.asyncio
+async def test_confirmation_saved_before_this_call_does_not_count(
+    client: AsyncClient, business_config: BusinessConfig
+):
+    """A "confirmed" reply saved long before this call (e.g. by the night call) is not proof that
+    this call confirmed."""
+    _, apt, sched = await _reminder_in_progress("+919876543312", "attempt-d4-old")
+    await apt.set(
+        {
+            Appointment.morning_response: "confirmed",
+            Appointment.morning_responded_at: datetime.now(UTC) - timedelta(hours=3),
+        }
+    )
+
+    await post_outbound_webhook(
+        client, outbound_payload("attempt-d4-old", str(sched.id), disposition="APPOINTMENT_CONFIRMED", duration=60)
+    )
+
+    call = await Call.find_one(Call.provider_call_id == "attempt-d4-old")
+    assert call.outcome == CallOutcome.no_decision
+
+
+@pytest.mark.asyncio
+async def test_record_confirmation_requires_a_known_reminder_call_ref(
+    client: AsyncClient, business_config: BusinessConfig
+):
+    missing = await client.post(
+        "/api/v1/agent-tools/record-confirmation",
+        json={"phone_number": "+919876543313", "response": "confirmed"},
+        headers=TOOL_HEADERS,
+    )
+    assert missing.status_code == 200
+    assert missing.json()["success"] is False
+
+    unknown = await client.post(
+        "/api/v1/agent-tools/record-confirmation",
+        json={"phone_number": "+919876543313", "call_ref": "not-a-schedule-id", "response": "confirmed"},
+        headers=TOOL_HEADERS,
+    )
+    assert unknown.status_code == 200
+    assert unknown.json()["success"] is False

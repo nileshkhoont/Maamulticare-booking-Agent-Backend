@@ -1,6 +1,6 @@
-"""The functions Edesy's agent invokes *while on the call* (folder-structure doc). Secured by
-`core.tool_auth.require_tool_secret` — a shared secret, not an admin JWT, since Edesy's servers
-call these directly with no admin session in play.
+"""The functions the Sarvam voice agents invoke *while on the call* (folder-structure doc).
+Secured by `core.tool_auth.require_tool_secret` — a shared secret, not an admin JWT, since Sarvam's
+servers call these directly with no admin session in play.
 
 `identify_person` is one addition beyond the folder-structure doc's original four tools
 (`check_slot_availability`, `book_appointment`, `reschedule_appointment`,
@@ -28,6 +28,7 @@ from app.repositories.appointment_repository import (
     ACTIVE_STATUSES,
     appointment_repository,
 )
+from app.repositories.call_repository import call_repository
 from app.repositories.call_schedule_repository import call_schedule_repository
 from app.repositories.person_repository import person_repository
 from app.schemas.call import ToolResponse
@@ -35,7 +36,12 @@ from app.services.appointment_service import appointment_service
 from app.services.callback_service import callback_service
 from app.services.slot_service import slot_service
 from app.utils.datetime_utils import ensure_utc, format_ist_human, format_ist_time
-from app.utils.validators import is_unresolved_placeholder, strip_unresolved_placeholder
+from app.utils.validators import (
+    is_phone_number,
+    is_unresolved_placeholder,
+    normalize_phone_number,
+    strip_unresolved_placeholder,
+)
 
 logger = get_logger(__name__)
 
@@ -53,21 +59,21 @@ def _reject_unresolved(value: str) -> str:
     if is_unresolved_placeholder(value):
         raise ValueError(
             "received an unresolved template token instead of a value — check this tool's "
-            "Request Body mapping in the Edesy dashboard"
+            "Request Body mapping in the Sarvam agent"
         )
     return value
 
 
-# Every optional free-text/id field an Edesy Custom Function can send. Edesy posts unfilled
-# optional parameters as the literal token (see utils/validators.py), so each one is normalised
-# back to None at the boundary — before any of it can reach a database write.
+# Every optional free-text/id field an agent tool can send. An unfilled optional parameter can
+# arrive as the literal template token (see utils/validators.py), so each one is normalised back to
+# None at the boundary — before any of it can reach a database write.
 OptionalToolStr = Annotated[str | None, BeforeValidator(strip_unresolved_placeholder)]
 RequiredToolStr = Annotated[str, BeforeValidator(_reject_unresolved)]
 
 
 def _strip_placeholder_before_datetime(value: object) -> object:
-    """Same reasoning as strip_unresolved_placeholder, for an optional datetime field — Edesy
-    posts the literal unrendered token when the model leaves it blank, which is not a parseable
+    """Same reasoning as strip_unresolved_placeholder, for an optional datetime field — the
+    platform may post the literal unrendered token when the model leaves it blank, which is not a parseable
     datetime and would 422 every call that legitimately has nothing to send here, so it must be
     normalised to None before Pydantic's datetime parser ever sees it.
     """
@@ -79,37 +85,53 @@ def _strip_placeholder_before_datetime(value: object) -> object:
 OptionalToolDateTime = Annotated[datetime | None, BeforeValidator(_strip_placeholder_before_datetime)]
 
 
+class NoCallerPhoneNumberError(Exception):
+    """The call can't be tied to a patient: no call_ref / interaction_id match, and phone_number
+    isn't a phone number (a Sarvam browser test sends the dashboard user's email there)."""
+
+
+NO_CALLER_PHONE_NUMBER_RESPONSE = ToolResponse(
+    success=False,
+    message=(
+        "This call has no caller phone number (for example a browser test from the Sarvam "
+        "dashboard), so no patient could be looked up and nothing was changed."
+    ),
+)
+
+
 async def _resolve_person_for_call(
     phone_number: str,
-    edesy_call_id: str | None,
+    call_ref: str | None,
     full_name: str | None = None,
     *,
+    interaction_id: str | None = None,
     overwrite_existing_name: bool = True,
 ) -> Person:
     """The authoritative identity for every agent-tool call that reads or changes appointment
     data — this is what actually enforces "an appointment can only be reached from the phone
     number the current call is really with", not just prompt wording.
 
-    For an OUTBOUND call, edesy_call_id (Edesy's own {{call.sid}} call-context token — never an
-    LLM-fillable parameter, same as phone_number is meant to be) is looked up against
-    call_schedules, which was written by OUR OWN dispatch code
-    (workers/tasks/outbound_call_task.py) the moment we placed the call — before Edesy, the LLM,
-    or the person on the other end of the line were ever involved. When a match exists, THAT
-    schedule's person is used and payload.phone_number is not consulted at all. This is
-    deliberate: if a caller says "cancel my friend's appointment, his number is ...", or if a
-    dashboard's Request Body ever mistakenly exposes phone_number as something the model can
-    fill in, it still cannot change whose appointment gets looked up, rescheduled, or cancelled
-    on an outbound call — the schedule fixes that before the call starts.
+    Looked up in this order (plan D5):
 
-    Falls back to phone_number-based lookup otherwise. That fallback is the ONLY path available
-    for INBOUND calls: Edesy's platform only ever fires one webhook, call.ended, AFTER the call
-    is already over (see integrations/edesy/webhook_events.py) — there is no call.started
-    signal, so nothing exists server-side to independently verify an inbound caller's number
-    against before the call happens. phone_number there is Edesy's own {{call.phone_number}}
-    call-context token, resolved by Edesy's telephony layer from the real caller ID — trusted the
-    same way it always has been, which is why it is critical that every tool's Request Body in
-    the Edesy dashboard maps phone_number to that token and does NOT list it as an LLM-fillable
-    parameter (see the prompt-update guidance delivered alongside this change).
+    1. call_ref — the call_schedules id OUR OWN dispatch code (workers/tasks/outbound_call_task.py,
+       reminder_dispatch_task.py) put into the call's agent variables before the call was placed,
+       and which the agent's tools send back from that variable, never as an LLM-fillable
+       parameter. When it names a schedule, THAT schedule's person is used and
+       payload.phone_number is not consulted at all. This is deliberate: if a caller says "cancel
+       my friend's appointment, his number is ...", or if a tool's Request Body ever mistakenly
+       exposes phone_number as something the model can fill in, it still cannot change whose
+       appointment gets looked up, rescheduled, or cancelled on an outbound call — the schedule
+       fixes that before the call starts.
+    2. interaction_id — Sarvam's Interaction ID for the call (main agent tools), matched against a
+       call already recorded with it.
+    3. phone_number — the ONLY path for an inbound call (there is no schedule, and the call's
+       record is only written by the after-call webhook). On the main agent it is Sarvam's "User
+       Identifier", resolved by Sarvam's telephony layer from the real caller ID; on the outbound
+       agents it's the phone_number variable our backend set. It is critical that every tool's
+       Request Body maps phone_number to that value and does NOT list it as an LLM-fillable
+       parameter. If it isn't a phone number at all (a Sarvam browser test sends the dashboard
+       user's login email), NoCallerPhoneNumberError is raised and no Person is looked up or
+       created — callers answer with NO_CALLER_PHONE_NUMBER_RESPONSE.
 
     overwrite_existing_name: False for identify_person specifically (see its own call site) —
     2026-09-23 incident: a caller asked to check a FRIEND's appointment and stated the friend's
@@ -121,21 +143,38 @@ async def _resolve_person_for_call(
     new Person has no existing name to protect, so full_name is still used to seed one on first
     contact either way — only an UPDATE to an already-known name is ever skipped.
     """
-    if edesy_call_id:
-        schedule = await call_schedule_repository.get_by_edesy_call_id(edesy_call_id)
+    person: Person | None = None
+    if call_ref:
+        schedule = await call_schedule_repository.get_by_id(call_ref)
         if schedule is not None:
             person = await person_repository.get_by_id(schedule.person_id)
-            if person is not None:
-                if person.phone_number != phone_number:
-                    logger.warning(
-                        "agent_tool_phone_number_mismatch_ignored",
-                        edesy_call_id=edesy_call_id,
-                        scheduled_phone_number=person.phone_number,
-                        payload_phone_number=phone_number,
-                    )
-                if overwrite_existing_name:
-                    return await person_repository.apply_name_if_given(person, full_name)
-                return person
+    if person is None and interaction_id:
+        call = await call_repository.get_by_provider_conversation_id(interaction_id)
+        if call is not None:
+            person = await person_repository.get_by_id(call.person_id)
+
+    if person is not None:
+        if person.phone_number != normalize_phone_number(phone_number):
+            logger.warning(
+                "agent_tool_phone_number_mismatch_ignored",
+                call_ref=call_ref,
+                interaction_id=interaction_id,
+                known_phone_number=person.phone_number,
+                payload_phone_number=phone_number,
+            )
+        if overwrite_existing_name:
+            return await person_repository.apply_name_if_given(person, full_name)
+        return person
+
+    if not is_phone_number(phone_number):
+        # The value itself is not logged: on a browser test it is the dashboard user's email.
+        logger.warning(
+            "agent_tool_no_caller_phone_number",
+            looks_like_email="@" in phone_number,
+            call_ref=call_ref,
+            interaction_id=interaction_id,
+        )
+        raise NoCallerPhoneNumberError
 
     if overwrite_existing_name:
         return await person_repository.get_or_create_by_phone(phone_number, full_name)
@@ -144,6 +183,10 @@ async def _resolve_person_for_call(
     if existing is not None:
         return existing
     return await person_repository.get_or_create_by_phone(phone_number, full_name)
+
+
+async def _source_schedule(call_ref: str | None):
+    return await call_schedule_repository.get_by_id(call_ref) if call_ref else None
 
 
 def _serialize_upcoming(appointments: list[Appointment]) -> list[dict]:
@@ -183,7 +226,7 @@ async def _resolve_appointment_id_or_disambiguate(
     DIFFERENT appointment's id to the tool, silently acting on the wrong appointment while the
     one the caller actually meant sat untouched. The first version of this check only ran when
     the agent chose to send expected_appointment_datetime — which it can simply forget to do
-    (still optional in the Edesy dashboard's Parameters, or just not top of mind), and on the
+    (still optional in the agent tool's parameters, or just not top of mind), and on the
     very next real call after this guard shipped, it did exactly that, and the guard never fired.
     So the check is no longer opt-in: whenever this person actually HAS more than one upcoming
     appointment, expected_appointment_datetime is mandatory, full stop, regardless of whether the
@@ -276,19 +319,24 @@ class IdentifyPersonRequest(BaseModel):
     # is a lookup, called well before any "is this really your own name?" confirmation exists
     # elsewhere in a flow, so it must never have the power to rename someone who's already known.
     full_name: OptionalToolStr = None
-    # Same reasoning as BookAppointmentRequest.edesy_call_id — passing this lets identity be
-    # resolved from the verified outbound call_schedule instead of the phone_number field alone.
-    edesy_call_id: OptionalToolStr = None
+    # Same reasoning as BookAppointmentRequest.call_ref — passing this lets identity be resolved
+    # from the verified outbound call_schedule instead of the phone_number field alone.
+    call_ref: OptionalToolStr = None
+    interaction_id: OptionalToolStr = None  # same reasoning as BookAppointmentRequest.interaction_id
 
 
 @router.post("/identify-person", response_model=ToolResponse)
 async def identify_person(payload: IdentifyPersonRequest) -> ToolResponse:
-    person = await _resolve_person_for_call(
-        payload.phone_number,
-        payload.edesy_call_id,
-        payload.full_name,
-        overwrite_existing_name=False,
-    )
+    try:
+        person = await _resolve_person_for_call(
+            payload.phone_number,
+            payload.call_ref,
+            payload.full_name,
+            interaction_id=payload.interaction_id,
+            overwrite_existing_name=False,
+        )
+    except NoCallerPhoneNumberError:
+        return NO_CALLER_PHONE_NUMBER_RESPONSE
     # Only ever future appointments — a booked-but-past appointment must never be reported as
     # something the caller "still has" (2026-09-23 finding).
     upcoming = await appointment_service.list_upcoming_for_person(str(person.id))
@@ -387,27 +435,28 @@ async def list_available_slots(payload: ListAvailableSlotsRequest) -> ToolRespon
 
 
 class BookAppointmentRequest(BaseModel):
-    # Resolved server-side from Edesy's own call-context variable ({{call.phone_number}}), not
-    # taken as an LLM-supplied parameter — a model can and does mis-remember/hallucinate an
-    # opaque person_id across turns (observed 2026-09-21: a call booked with person_id="none"
-    # because the agent's prompt never called identify_person). The phone number is the one
-    # value Edesy resolves live from the call itself, so resolving the Person from it here
-    # guarantees every appointment has a real person_id regardless of what the prompt does.
+    # Filled by the platform, not taken as an LLM-supplied parameter (main agent: Sarvam's User
+    # Identifier; outbound agents: the phone_number variable our backend set) — a model can and
+    # does mis-remember/hallucinate an opaque person_id across turns (observed 2026-09-21: a call
+    # booked with person_id="none" because the agent's prompt never called identify_person).
+    # Resolving the Person from it here guarantees every appointment has a real person_id
+    # regardless of what the prompt does.
     phone_number: RequiredToolStr
     requested_datetime: datetime
     # No call_id field here on purpose — our internal calls._id doesn't exist yet at this point
     # (that document is only created when the call.ended webhook arrives, after the call is
     # already over), so there was never a real value an agent could supply for it. It was
-    # observed sending "none", made-up placeholders, or Edesy's own call id (the wrong id
+    # observed sending "none", made-up placeholders, or the platform's own call id (the wrong id
     # entirely).
     #
-    # edesy_call_id is different: it's Edesy's own call-context variable ({{call.sid}}),
-    # resolved live by Edesy's platform, not guessed by the LLM — so it's exact and globally
-    # unique per call even when the same person has two calls at once. call_service.py uses it
-    # for an exact-match correlation once the call.ended webhook creates the real Call document,
-    # falling back to a person+timing heuristic only when this wasn't provided (e.g. an older
-    # dashboard config, or the prompt genuinely doesn't have it).
-    edesy_call_id: OptionalToolStr = None
+    # call_ref is different: it's the call_ref agent variable our backend set before placing the
+    # call (the call_schedules id — empty on inbound calls), sent from that variable, not guessed
+    # by the LLM. interaction_id is Sarvam's own Interaction ID for the call (main agent tools).
+    # Either is stored on the appointment (pending_call_ref) so call_service.py can link it to the
+    # real Call document once the after-call webhook creates it, falling back to a person+timing
+    # heuristic only when neither was provided.
+    call_ref: OptionalToolStr = None
+    interaction_id: OptionalToolStr = None
     # If the caller states/confirms their name during this call (e.g. a call that was scheduled
     # with only a phone number), pass it here so it actually reaches the Person record — the
     # same update-if-different logic identify_person already uses. Optional: omitted or None
@@ -417,19 +466,18 @@ class BookAppointmentRequest(BaseModel):
 
 @router.post("/book-appointment", response_model=ToolResponse)
 async def book_appointment(payload: BookAppointmentRequest) -> ToolResponse:
-    person = await _resolve_person_for_call(
-        payload.phone_number, payload.edesy_call_id, payload.full_name
-    )
-    # This tool is used on BOTH directions of call. A call we placed ourselves has a call_schedules
-    # row keyed by this edesy_call_id (written at dispatch time, before the call existed), so its
+    try:
+        person = await _resolve_person_for_call(
+            payload.phone_number, payload.call_ref, payload.full_name, interaction_id=payload.interaction_id
+        )
+    except NoCallerPhoneNumberError:
+        return NO_CALLER_PHONE_NUMBER_RESPONSE
+    # This tool is used on BOTH directions of call. A call we placed ourselves carries its
+    # call_schedules id as call_ref (set at dispatch time, before the call existed), so its
     # presence is what marks the call as outbound — previously every appointment was hardcoded
     # "inbound_call", even ones the agent booked during an admin-scheduled call.
     booking_source = BookingSource.inbound_call
-    source_schedule = (
-        await call_schedule_repository.get_by_edesy_call_id(payload.edesy_call_id)
-        if payload.edesy_call_id
-        else None
-    )
+    source_schedule = await _source_schedule(payload.call_ref)
     if source_schedule:
         booking_source = (
             BookingSource.web_enquiry_call
@@ -442,7 +490,7 @@ async def book_appointment(payload: BookAppointmentRequest) -> ToolResponse:
             person_id=str(person.id),
             appointment_datetime=payload.requested_datetime,
             booking_source=booking_source,
-            pending_edesy_call_id=payload.edesy_call_id,
+            pending_call_ref=payload.interaction_id or payload.call_ref,
         )
     except AppError as exc:
         return ToolResponse(success=False, message=exc.message)
@@ -459,8 +507,8 @@ async def book_appointment(payload: BookAppointmentRequest) -> ToolResponse:
 
 
 class RescheduleAppointmentRequest(BaseModel):
-    # Same reasoning as BookAppointmentRequest.phone_number — resolved from Edesy's call context,
-    # not trusted from the LLM. appointment_id is still accepted (from identify_person's result,
+    # Same reasoning as BookAppointmentRequest.phone_number — filled by the platform, not trusted
+    # from the LLM. appointment_id is still accepted (from identify_person's result,
     # if the prompt calls it) but is optional: if missing or stale, we fall back to the person's
     # current active appointment looked up server-side, so a reschedule still succeeds correctly
     # even when the model never captured a valid appointment_id.
@@ -475,15 +523,19 @@ class RescheduleAppointmentRequest(BaseModel):
     # confirmed "1:00 PM" out loud to the caller but sent a different appointment's id — this is
     # what catches that the moment it happens, instead of relying on getting it right unchecked.
     expected_appointment_datetime: OptionalToolDateTime = None
-    edesy_call_id: OptionalToolStr = None  # same reasoning as BookAppointmentRequest.edesy_call_id
+    call_ref: OptionalToolStr = None  # same reasoning as BookAppointmentRequest.call_ref
+    interaction_id: OptionalToolStr = None  # same reasoning as BookAppointmentRequest.interaction_id
     full_name: OptionalToolStr = None  # same reasoning as BookAppointmentRequest.full_name
 
 
 @router.post("/reschedule-appointment", response_model=ToolResponse)
 async def reschedule_appointment(payload: RescheduleAppointmentRequest) -> ToolResponse:
-    person = await _resolve_person_for_call(
-        payload.phone_number, payload.edesy_call_id, payload.full_name
-    )
+    try:
+        person = await _resolve_person_for_call(
+            payload.phone_number, payload.call_ref, payload.full_name, interaction_id=payload.interaction_id
+        )
+    except NoCallerPhoneNumberError:
+        return NO_CALLER_PHONE_NUMBER_RESPONSE
 
     appointment_id, early_response = await _resolve_appointment_id_or_disambiguate(
         person,
@@ -499,7 +551,7 @@ async def reschedule_appointment(payload: RescheduleAppointmentRequest) -> ToolR
         appointment = await appointment_service.reschedule_existing(
             appointment_id=appointment_id,
             new_appointment_datetime=payload.new_appointment_datetime,
-            pending_edesy_call_id=payload.edesy_call_id,
+            pending_call_ref=payload.interaction_id or payload.call_ref,
         )
     except AppError as exc:
         return ToolResponse(success=False, message=exc.message)
@@ -528,12 +580,18 @@ class CancelAppointmentRequest(BaseModel):
     # whenever appointment_id was picked out of a multi-appointment list.
     expected_appointment_datetime: OptionalToolDateTime = None
     reason: OptionalToolStr = None
-    edesy_call_id: OptionalToolStr = None  # same reasoning as BookAppointmentRequest.edesy_call_id
+    call_ref: OptionalToolStr = None  # same reasoning as BookAppointmentRequest.call_ref
+    interaction_id: OptionalToolStr = None  # same reasoning as BookAppointmentRequest.interaction_id
 
 
 @router.post("/cancel-appointment", response_model=ToolResponse)
 async def cancel_appointment(payload: CancelAppointmentRequest) -> ToolResponse:
-    person = await _resolve_person_for_call(payload.phone_number, payload.edesy_call_id)
+    try:
+        person = await _resolve_person_for_call(
+            payload.phone_number, payload.call_ref, interaction_id=payload.interaction_id
+        )
+    except NoCallerPhoneNumberError:
+        return NO_CALLER_PHONE_NUMBER_RESPONSE
 
     appointment_id, early_response = await _resolve_appointment_id_or_disambiguate(
         person,
@@ -579,7 +637,7 @@ async def cancel_appointment(payload: CancelAppointmentRequest) -> ToolResponse:
 
 
 def _blank_before_int(value: object) -> object:
-    """Optional integer tool field: Edesy/the LLM may send "", "none", "null" or the unrendered
+    """Optional integer tool field: the platform/the LLM may send "", "none", "null" or the unrendered
     token when it has nothing to say — normalise those to None before Pydantic's int parser.
     """
     if isinstance(value, str):
@@ -589,8 +647,8 @@ def _blank_before_int(value: object) -> object:
 
 
 class LogCallbackRequest(BaseModel):
-    # Same reasoning as BookAppointmentRequest.phone_number — resolved from Edesy's call context,
-    # not trusted from the LLM.
+    # Same reasoning as BookAppointmentRequest.phone_number — filled by the platform, not trusted
+    # from the LLM.
     phone_number: RequiredToolStr
     # Either an absolute time (IST unless it carries an offset) OR minutes_from_now — for a
     # relative request ("call me in 5 minutes") the agent must NOT do clock math itself: it has no
@@ -600,14 +658,14 @@ class LogCallbackRequest(BaseModel):
     requested_datetime: Annotated[datetime | None, BeforeValidator(_strip_placeholder_before_datetime)] = None
     minutes_from_now: Annotated[int | None, BeforeValidator(_blank_before_int)] = None
     # Optional — the agent has no way to know our internal calls._id mid-conversation (that
-    # document doesn't exist until the call.ended webhook arrives, after the call is already
-    # over; see integrations/edesy/webhook_events.py). Was required before 2026-09-17, which made
-    # this tool impossible for the agent to ever call successfully — kept here only in case Vani
-    # exposes its own call reference to the agent, purely informational if provided.
+    # document doesn't exist until the after-call webhook arrives, after the call is already
+    # over). Was required before 2026-09-17, which made this tool impossible for the agent to ever
+    # call successfully — kept only for backward compatibility, purely informational if provided.
     source_call_id: OptionalToolStr = None
     appointment_id: OptionalToolStr = None
     full_name: OptionalToolStr = None  # same reasoning as BookAppointmentRequest.full_name
-    edesy_call_id: OptionalToolStr = None  # same reasoning as BookAppointmentRequest.edesy_call_id
+    call_ref: OptionalToolStr = None  # same reasoning as BookAppointmentRequest.call_ref
+    interaction_id: OptionalToolStr = None  # same reasoning as BookAppointmentRequest.interaction_id
 
 
 @router.post("/log-callback-request", response_model=ToolResponse)
@@ -624,9 +682,12 @@ async def log_callback_request(payload: LogCallbackRequest) -> ToolResponse:
             message="Send either minutes_from_now (e.g. 5) or requested_datetime in IST",
         )
 
-    person = await _resolve_person_for_call(
-        payload.phone_number, payload.edesy_call_id, payload.full_name
-    )
+    try:
+        person = await _resolve_person_for_call(
+            payload.phone_number, payload.call_ref, payload.full_name, interaction_id=payload.interaction_id
+        )
+    except NoCallerPhoneNumberError:
+        return NO_CALLER_PHONE_NUMBER_RESPONSE
     try:
         schedule = await callback_service.create_callback(
             person_id=str(person.id),
@@ -655,19 +716,20 @@ async def log_callback_request(payload: LogCallbackRequest) -> ToolResponse:
 
 class RecordConfirmationRequest(BaseModel):
     phone_number: RequiredToolStr
-    edesy_call_id: OptionalToolStr = None
+    # The reminder call's call_schedules id, from the call_ref variable our backend set.
+    call_ref: OptionalToolStr = None
     response: Literal["confirmed", "wants_reschedule", "wants_cancel", "unsure"]
 
 
 @router.post("/record-confirmation", response_model=ToolResponse)
 async def record_confirmation(payload: RecordConfirmationRequest) -> ToolResponse:
-    if not payload.edesy_call_id:
+    if not payload.call_ref:
         return ToolResponse(
             success=False,
-            message="edesy_call_id is required to authoritatively identify the reminder call schedule",
+            message="call_ref is required to authoritatively identify the reminder call schedule",
         )
 
-    schedule = await call_schedule_repository.get_by_edesy_call_id(payload.edesy_call_id)
+    schedule = await call_schedule_repository.get_by_id(payload.call_ref)
     if (
         schedule is None
         or schedule.call_purpose
@@ -716,7 +778,7 @@ async def record_confirmation(payload: RecordConfirmationRequest) -> ToolRespons
                         {
                             Appointment.status: AppointmentStatus.confirmed,
                             Appointment.confirmed_at: now,
-                            Appointment.confirmed_by_call_id: payload.edesy_call_id,
+                            Appointment.confirmed_by_call_id: payload.call_ref,
                             Appointment.morning_response: response_val,
                             Appointment.morning_responded_at: now,
                         }
@@ -753,7 +815,7 @@ async def record_confirmation(payload: RecordConfirmationRequest) -> ToolRespons
     logger.info(
         "reminder_confirmation_recorded",
         appointment_id=str(updated_apt.id),
-        edesy_call_id=payload.edesy_call_id,
+        call_ref=payload.call_ref,
         purpose=schedule.call_purpose,
         response=response_val,
         new_status=updated_apt.status.value,

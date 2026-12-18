@@ -1,9 +1,11 @@
+"""The 5-minute backfill: Sarvam transcripts (and outcomes) a call's webhook couldn't get."""
+
 from datetime import UTC, datetime, timedelta
 
 import pytest
 
 from app.core.constants import CallStatus, CallType, Direction
-from app.integrations.edesy.schemas import EdesyCallSummary
+from app.integrations.sarvam.schemas import Attempt
 from app.models.call import Call
 from app.models.person import Person
 from app.workers.tasks import recording_backfill_task
@@ -11,118 +13,87 @@ from app.workers.tasks.recording_backfill_task import backfill_missing_recording
 
 
 @pytest.mark.asyncio
-async def test_no_candidates_never_calls_edesy(monkeypatch):
-    """Nothing missing a recording -> must not even attempt an Edesy call."""
-    called = False
-
-    async def fail_if_called(limit: int = 50):
-        nonlocal called
-        called = True
-        return []
-
-    monkeypatch.setattr(recording_backfill_task.edesy_client, "list_calls", fail_if_called)
-
-    filled = await backfill_missing_recordings_once()
-    assert filled == 0
-    assert called is False
+async def test_no_candidates_never_calls_sarvam(fake_sarvam):
+    assert await backfill_missing_recordings_once() == 0
+    assert fake_sarvam.attempt_lookups == []
 
 
 @pytest.mark.asyncio
-async def test_fills_only_the_matching_answered_call(monkeypatch):
-    """Regression test for the 2026-09-22 finding: Edesy's recording isn't always ready the
-    instant call.ended fires, so this sweep must pick up a call left with recording_url=None and
-    fill it once Edesy actually has it — while leaving unrelated/ineligible calls untouched.
-    """
-    person = Person(phone_number="+15551250000")
+async def test_fills_only_the_matching_sarvam_call_transcript(fake_sarvam):
+    person = Person(phone_number="+919510211376")
     await person.insert()
 
-    target = Call(
-        person_id=str(person.id),
-        call_type=CallType.inbound,
-        direction=Direction.inbound,
-        call_status=CallStatus.answered,
-        edesy_call_id="sid-fill-me",
-        recording_url=None,
-    )
-    await target.insert()
+    def _call(**fields) -> Call:
+        base = dict(
+            person_id=str(person.id),
+            call_type=CallType.inbound,
+            direction=Direction.inbound,
+            call_status=CallStatus.answered,
+            provider="sarvam",
+            outcome="success",
+        )
+        base.update(fields)
+        return Call(**base)
 
-    already_has_one = Call(
-        person_id=str(person.id),
-        call_type=CallType.inbound,
-        direction=Direction.inbound,
-        call_status=CallStatus.answered,
-        edesy_call_id="sid-already-has-recording",
-        recording_url="https://recordings.example/already-there",
-    )
-    await already_has_one.insert()
-
-    missed_call = Call(
-        person_id=str(person.id),
-        call_type=CallType.inbound,
-        direction=Direction.inbound,
-        call_status=CallStatus.missed,
-        edesy_call_id="sid-missed",
-        recording_url=None,
-    )
-    await missed_call.insert()
-
-    too_old = Call(
-        person_id=str(person.id),
-        call_type=CallType.inbound,
-        direction=Direction.inbound,
-        call_status=CallStatus.answered,
-        edesy_call_id="sid-too-old",
-        recording_url=None,
-    )
-    await too_old.insert()
+    target = _call(provider_conversation_id="20261215/fill-me")
+    already_has_one = _call(provider_conversation_id="20261215/has-one", transcript="agent: kept")
+    old_edesy_call = _call(provider="edesy", provider_conversation_id="conv-old")
+    too_old = _call(provider_conversation_id="20261215/too-old")
+    for call in (target, already_has_one, old_edesy_call, too_old):
+        await call.insert()
     too_old.created_at = datetime.now(UTC) - timedelta(hours=recording_backfill_task.GIVE_UP_AFTER_HOURS + 1)
     await too_old.save()
 
-    async def fake_list_calls(limit: int = 50):
-        return [
-            EdesyCallSummary(
-                conversationId="conv-1", callSid="sid-fill-me", recordingUrl="https://recordings.example/conv-1"
-            ),
-            EdesyCallSummary(
-                conversationId="conv-2", callSid="sid-too-old", recordingUrl="https://recordings.example/conv-2"
-            ),
-            EdesyCallSummary(conversationId="conv-3", callSid="sid-unrelated", recordingUrl=None),
-        ]
+    for interaction_id in ("20261215/fill-me", "20261215/has-one", "conv-old", "20261215/too-old"):
+        fake_sarvam.add_transcript(interaction_id, [("assistant", "નમસ્તે!"), ("user", "Hello")])
 
-    monkeypatch.setattr(recording_backfill_task.edesy_client, "list_calls", fake_list_calls)
+    assert await backfill_missing_recordings_once() == 1
 
-    filled = await backfill_missing_recordings_once()
-    assert filled == 1
-
-    updated_target = await Call.get(target.id)
-    assert updated_target.recording_url == "https://recordings.example/conv-1"
-
-    unchanged_already_has_one = await Call.get(already_has_one.id)
-    assert unchanged_already_has_one.recording_url == "https://recordings.example/already-there"
-
-    unchanged_too_old = await Call.get(too_old.id)
-    assert unchanged_too_old.recording_url is None
+    assert (await Call.get(target.id)).transcript == "agent: નમસ્તે!\nuser: Hello"
+    assert (await Call.get(already_has_one.id)).transcript == "agent: kept"
+    assert (await Call.get(old_edesy_call.id)).transcript is None
+    assert (await Call.get(too_old.id)).transcript is None
 
 
 @pytest.mark.asyncio
-async def test_edesy_failure_is_swallowed_not_raised(monkeypatch):
-    """No EDESY_API_KEY in the test environment — the sweep must degrade gracefully, never crash
-    the Beat schedule or the in-process scheduler.
-    """
-    person = Person(phone_number="+15551260000")
+async def test_outcome_is_filled_for_outbound_calls_only(fake_sarvam):
+    person = Person(phone_number="+919510211376")
+    await person.insert()
+    outbound = Call(
+        person_id=str(person.id),
+        call_type=CallType.outbound_admin_scheduled,
+        direction=Direction.outbound,
+        call_status=CallStatus.answered,
+        provider="sarvam",
+        provider_call_id="attempt-outcome",
+        provider_conversation_id="20261215/outcome",
+        transcript="agent: Hello\nuser: Hi",
+    )
+    await outbound.insert()
+    fake_sarvam.attempts["attempt-outcome"] = Attempt(
+        attempt_id="attempt-outcome", agent_variables={"disposition": "SUCCESS"}
+    )
+
+    assert await backfill_missing_recordings_once() == 1
+    assert (await Call.get(outbound.id)).outcome == "success"
+
+
+@pytest.mark.asyncio
+async def test_sarvam_failure_is_swallowed_not_raised(fake_sarvam):
+    """Sarvam down — the sweep must degrade gracefully, never crash the Beat schedule or the
+    in-process scheduler."""
+    person = Person(phone_number="+919510211376")
     await person.insert()
     call = Call(
         person_id=str(person.id),
         call_type=CallType.outbound_admin_scheduled,
         direction=Direction.outbound,
         call_status=CallStatus.answered,
-        edesy_call_id="sid-no-credentials",
-        recording_url=None,
+        provider="sarvam",
+        provider_conversation_id="20261215/down",
     )
     await call.insert()
+    fake_sarvam.transcript_error = True
 
-    filled = await backfill_missing_recordings_once()
-    assert filled == 0
-
-    unchanged = await Call.get(call.id)
-    assert unchanged.recording_url is None
+    assert await backfill_missing_recordings_once() == 0
+    assert (await Call.get(call.id)).transcript is None

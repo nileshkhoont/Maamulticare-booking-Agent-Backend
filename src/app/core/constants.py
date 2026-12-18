@@ -83,20 +83,28 @@ class Direction(str, Enum):
     outbound = "outbound"
 
 
+class VoiceProvider(str, Enum):
+    """The voice platform that handled a call: Edesy before the Sarvam switch, Sarvam after."""
+
+    edesy = "edesy"
+    sarvam = "sarvam"
+
+
 class CallStatus(str, Enum):
     answered = "answered"
     missed = "missed"
     failed = "failed"
-    # The person picked up and asked to be called later (Edesy disposition CALLBACK_SCHEDULED).
+    # The person picked up and asked to be called later (disposition CALLBACK_SCHEDULED).
     busy = "busy"
     no_answer = "no_answer"
-    # The phone line itself was busy (Edesy disposition BUSY) — nobody was reached.
+    # The phone line itself was busy (call status busy / disposition BUSY) — nobody was reached.
     line_busy = "line_busy"
 
 
 class CallOutcome(str, Enum):
-    """Edesy's call outcome (its `endDisposition`, sent in the webhook as outcome.disposition) —
-    see services/call_service.py's _DISPOSITION_TO_OUTCOME for the exact mapping."""
+    """The call's outcome, from the agent's `disposition` output variable — see
+    services/call_outcome_rules.py's DISPOSITION_TO_OUTCOME for the exact mapping. Calls migrated
+    from Edesy keep the outcome they were stored with."""
 
     success = "success"
     not_interested = "not_interested"
@@ -153,7 +161,7 @@ class CallScheduleStatus(str, Enum):
     completed = "completed"
     missed = "missed"
     # The last attempt connected but the person was never reached (silent, voicemail, line busy,
-    # no answer or failed per Edesy's outcome) — see call_service.handle_call_ended.
+    # no answer or failed) — see services/sarvam_call_service.py.
     no_response = "no_response"
     cancelled = "cancelled"
 

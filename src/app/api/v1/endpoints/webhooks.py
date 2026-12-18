@@ -1,60 +1,82 @@
-from fastapi import APIRouter, HTTPException, Request, Response, status
+from fastapi import APIRouter, HTTPException, Query, Request, Response, status
+from pydantic import ValidationError
 
 from app.core.config import settings
 from app.core.logging import get_logger
-from app.core.webhook_security import (
-    verify_edesy_signature,
-    verify_meta_signature,
-    verify_static_header_secret,
-)
-from app.integrations.edesy.webhook_events import parse_webhook_event
+from app.core.webhook_security import verify_meta_signature
+from app.integrations.sarvam.schemas import InboundWebhookPayload, OutboundWebhookPayload
+from app.integrations.sarvam.webhook_security import verify_inbound_signature, verify_outbound_token
+from app.repositories.call_schedule_repository import call_schedule_repository
 from app.schemas.common import Message
-from app.services.call_service import call_service
+from app.services.sarvam_call_service import sarvam_call_service
 from app.services.whatsapp_notification_service import whatsapp_notification_service
 
 router = APIRouter(prefix="/webhooks", tags=["webhooks"])
 logger = get_logger(__name__)
 
 
-@router.post("/edesy", response_model=Message)
-async def edesy_webhook(request: Request) -> Message:
-    """Receives Vani/Edesy's webhook deliveries. Per the dashboard's own description ("After
-    every call ends"), there is exactly one real event — `call.ended`, fired once per call with
-    the full outcome + transcript (see integrations/edesy/webhook_events.py for how this was
-    confirmed against a real captured payload, and why the shape is nested rather than flat).
+def _attempt_number(payload: OutboundWebhookPayload) -> int | None:
+    metadata = (payload.webhook_config.metadata if payload.webhook_config else None) or {}
+    try:
+        return int(metadata.get("attempt_number"))
+    except (TypeError, ValueError):
+        return None
 
-    On anything we can't parse (unrecognized event name, or Vani changing the shape again), we
-    log the full payload and still return 200 — this is an undocumented third-party API, and a
-    shape drift here must show up in our own logs, not as a "delivery failed" state on Vani's
-    dashboard that could cause them to disable or back off the webhook.
+
+@router.post("/sarvam/outbound", response_model=Message)
+async def sarvam_outbound_webhook(
+    request: Request,
+    s: str | None = Query(default=None, description="call_schedules id"),
+    t: str | None = Query(default=None, description="our token for this schedule + attempt"),
+) -> Message:
+    """Sarvam's after-call webhook for an Instant Outbound call — one per attempt, connected or
+    not. Sarvam does not sign these, so the URL we gave it for this call carries our own token
+    (integrations/sarvam/webhook_security.py); the attempt number it was issued for comes back in
+    webhook_config.metadata. A shape we can't read is logged and still answered 200, so a format
+    change shows up in our logs rather than as failed deliveries on Sarvam's side.
     """
     raw_body = await request.body()
+    try:
+        payload = OutboundWebhookPayload.model_validate_json(raw_body)
+    except ValidationError as exc:
+        logger.warning("sarvam_outbound_webhook_unreadable", error=str(exc)[:1000])
+        if not s or not t:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid webhook credentials") from exc
+        return Message(detail="ok")
 
-    # The dashboard's webhook panel only exposes a URL + free-form "Custom Headers" field (no
-    # documented HMAC signing secret), so a static shared-secret header is the primary check —
-    # configure one of these in the dashboard with EDESY_WEBHOOK_SECRET as the value. The
-    # X-Webhook-Signature/HMAC path is kept as a fallback in case the account does sign requests.
-    authorized = (
-        verify_static_header_secret(request.headers.get("Authorization"))
-        or verify_static_header_secret(request.headers.get("X-Webhook-Secret"))
-        or verify_edesy_signature(raw_body, request.headers.get("X-Webhook-Signature"))
-    )
-    if not authorized:
-        logger.warning("edesy_webhook_unauthorized")
+    attempt_number = _attempt_number(payload)
+    if not verify_outbound_token(s, attempt_number, t):
+        logger.warning("sarvam_outbound_webhook_unauthorized", schedule_id=s)
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid webhook credentials")
 
+    schedule = await call_schedule_repository.get_by_id(s or "")
+    if schedule is None:
+        logger.error("sarvam_outbound_webhook_schedule_missing", schedule_id=s, attempt_id=payload.attempt_id)
+        return Message(detail="ok")
+
+    assert attempt_number is not None
+    await sarvam_call_service.handle_outbound(payload, schedule, attempt_number)
+    return Message(detail="ok")
+
+
+@router.post("/sarvam/inbound", response_model=Message)
+async def sarvam_inbound_webhook(request: Request) -> Message:
+    """Sarvam's after-call webhook for an inbound call (the main agent's deployment, configured
+    with a saved webhook so every delivery is signed — Sarvam-Signature / Sarvam-Timestamp)."""
+    raw_body = await request.body()
+    if not verify_inbound_signature(
+        raw_body, request.headers.get("Sarvam-Signature"), request.headers.get("Sarvam-Timestamp")
+    ):
+        logger.warning("sarvam_inbound_webhook_unauthorized")
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid webhook signature")
+
     try:
-        payload = await request.json()
-    except ValueError:
-        logger.warning("edesy_webhook_invalid_json", body=raw_body[:2000])
+        payload = InboundWebhookPayload.model_validate_json(raw_body)
+    except ValidationError as exc:
+        logger.warning("sarvam_inbound_webhook_unreadable", error=str(exc)[:1000], body=raw_body[:2000])
         return Message(detail="ok")
 
-    event = parse_webhook_event(payload)
-    if event is None:
-        # Already logged (with the full payload) inside parse_webhook_event.
-        return Message(detail="ok")
-
-    await call_service.handle_call_ended(event)
+    await sarvam_call_service.handle_inbound(payload)
     return Message(detail="ok")
 
 

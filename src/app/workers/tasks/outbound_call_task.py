@@ -1,8 +1,13 @@
-"""Picks up due call_schedules entries and places the call via Edesy. `place_call` is not
-idempotent on Edesy's side, so `call_schedules._id` is passed as the idempotency key
-(folder-structure doc's cross-cutting practices table), and a schedule is claimed out of
-"pending" with one atomic find_one_and_update before dispatch, so the same due entry is never
-picked up twice by overlapping polls.
+"""Picks up due call_schedules entries and places each call through Sarvam's Instant Outbound
+API. A schedule is claimed out of "pending" with one atomic find_one_and_update before dispatch, so
+the same due entry is never picked up twice by overlapping polls.
+
+Sarvam has no idempotency key, so a placement is never retried blindly (plan D11):
+- certainly not placed (Sarvam refused it, e.g. 422, or was unreachable) -> retry_or_finalize,
+  exactly as before;
+- maybe placed (timed out after sending, or a server error) -> left in_progress. If Sarvam did
+  place it, the call's own webhook (its URL carries this schedule id) settles the row; otherwise the
+  stuck-call sweep (missed_call_retry_task.py) does, after STUCK_THRESHOLD_MINUTES.
 """
 
 import asyncio
@@ -11,16 +16,17 @@ from datetime import UTC, datetime
 from beanie.operators import Set
 
 from app.core.config import settings
-from app.core.constants import CallPurpose, CallScheduleStatus
-from app.core.exceptions import EdesyIntegrationError
+from app.core.constants import CallPurpose, CallScheduleStatus, VoiceProvider
+from app.core.exceptions import SarvamIntegrationError, SarvamPlacementUncertainError
 from app.core.logging import get_logger
 from app.db.mongodb import close_db, connect_db
-from app.integrations.edesy.client import edesy_client
-from app.integrations.edesy.prompts import (
+from app.integrations.sarvam.apps import app_for_purpose
+from app.integrations.sarvam.client import sarvam_client
+from app.integrations.sarvam.variables import (
     build_call_variables,
     build_web_enquiry_call_variables,
-    render_admin_instructions_context,
 )
+from app.integrations.sarvam.webhook_security import outbound_webhook_url
 from app.models.call_schedule import CallSchedule
 from app.models.person import Person
 from app.models.web_enquiry import WebEnquiry
@@ -31,16 +37,9 @@ from app.workers.celery_app import celery_app
 logger = get_logger(__name__)
 
 
-def _resolve_outbound_agent_id(call_purpose: CallPurpose | str) -> str | None:
-    """Returns the Edesy agent ID for regular outbound queue calls.
-
-    - web_enquiry -> EDESY_WEB_ENQUIRY_AGENT_ID ONLY (never falls back to EDESY_AGENT_ID)
-    - others      -> EDESY_AGENT_ID
-    """
-    purpose_val = call_purpose.value if isinstance(call_purpose, CallPurpose) else str(call_purpose)
-    if purpose_val == CallPurpose.web_enquiry.value:
-        return (settings.edesy_web_enquiry_agent_id or "").strip() or None
-    return (settings.edesy_agent_id or "").strip() or None
+def webhook_metadata(schedule: CallSchedule) -> dict:
+    """Echoed back by Sarvam in the call's webhook — the attempt the URL token was issued for."""
+    return {"call_schedule_id": str(schedule.id), "attempt_number": schedule.attempt_number}
 
 
 async def dispatch_due_calls_once() -> int:
@@ -48,23 +47,17 @@ async def dispatch_due_calls_once() -> int:
     task below and by workers/inprocess_scheduler.py (a Redis/Celery-free dev fallback that runs
     this same logic on a timer inside the API process itself).
     """
-    if not (settings.edesy_agent_id or settings.edesy_web_enquiry_agent_id):
+    if not (app_for_purpose(CallPurpose.admin_scheduled) or app_for_purpose(CallPurpose.web_enquiry)):
         logger.warning(
             "outbound_call_task_skipped",
-            reason="Neither EDESY_AGENT_ID nor EDESY_WEB_ENQUIRY_AGENT_ID is configured",
+            reason="Neither SARVAM_MAIN_APP_ID/_VERSION nor SARVAM_WEB_ENQUIRY_APP_ID/_VERSION is configured",
         )
         return 0
-    # EDESY_FROM_NUMBER is intentionally optional, not a dispatch-blocking requirement: when unset,
-    # from_number below is None, EdesyPlaceCallRequest.fromNumber is omitted from the request body,
-    # and Edesy falls back to its own account-level default number rather than the call failing to
-    # go out at all. Set it explicitly whenever possible though — see Settings.edesy_from_number's
-    # docstring for why that default was root-caused (2026-09-30) to resolve to the free trial
-    # number instead of the hospital's actual purchased number on at least one real account.
-    if not settings.edesy_from_number:
+    if not settings.sarvam_outbound_webhook_token_secret:
         logger.warning(
-            "outbound_call_edesy_from_number_not_configured",
-            note="Falling back to Edesy's own default number for this dispatch batch.",
+            "outbound_call_task_skipped", reason="SARVAM_OUTBOUND_WEBHOOK_TOKEN_SECRET is not configured"
         )
+        return 0
 
     dispatched = 0
     due = await call_schedule_repository.list_due(
@@ -75,12 +68,12 @@ async def dispatch_due_calls_once() -> int:
         ],
     )
     for candidate in due:
-        agent_id = _resolve_outbound_agent_id(candidate.call_purpose)
-        if not agent_id:
+        app = app_for_purpose(candidate.call_purpose)
+        if app is None:
             reason = (
-                "EDESY_WEB_ENQUIRY_AGENT_ID not configured"
+                "SARVAM_WEB_ENQUIRY_APP_ID/_VERSION not configured"
                 if candidate.call_purpose == CallPurpose.web_enquiry
-                else "EDESY_AGENT_ID not configured"
+                else "SARVAM_MAIN_APP_ID/_VERSION not configured"
             )
             logger.warning(
                 "outbound_call_task_skipped",
@@ -99,20 +92,14 @@ async def dispatch_due_calls_once() -> int:
             continue
 
         # Every write below is a $set of only the field it changes (never schedule.save()): the
-        # call.ended webhook (services/call_service.py) can finalize this same row at any moment
-        # once the call is placed, and a full-document save would overwrite its result.
+        # call's webhook (services/sarvam_call_service.py) can finalize this same row at any
+        # moment once the call is placed, and a full-document save would overwrite its result.
         person = await Person.get(schedule.person_id)
         if person is None or person.is_deleted:
             logger.error("outbound_call_person_missing", schedule_id=str(schedule.id))
             await schedule.update(Set({CallSchedule.status: CallScheduleStatus.cancelled}))
             continue
 
-        context = {
-            "call_schedule_id": str(schedule.id),
-            "person_id": schedule.person_id,
-            "appointment_id": schedule.appointment_id,
-            "admin_instructions": render_admin_instructions_context(schedule.admin_instructions),
-        }
         upcoming_appointments = await appointment_repository.list_upcoming_for_person(schedule.person_id)
         # Only bother looking for a past ("expired") appointment when there's nothing upcoming —
         # it's only ever used for that branch (see build_call_variables).
@@ -121,6 +108,7 @@ async def dispatch_due_calls_once() -> int:
             if upcoming_appointments
             else await appointment_repository.get_active_for_person(schedule.person_id)
         )
+        call_ref = str(schedule.id)
         if schedule.call_purpose == CallPurpose.web_enquiry:
             # Latest form linked to this call (several forms can share one pending call).
             enquiry = (
@@ -129,42 +117,42 @@ async def dispatch_due_calls_once() -> int:
                 .first_or_none()
             )
             variables = build_web_enquiry_call_variables(
-                person, upcoming_appointments, last_expired_appointment, enquiry
+                person, upcoming_appointments, last_expired_appointment, enquiry, call_ref=call_ref
             )
         else:
-            variables = build_call_variables(person, upcoming_appointments, last_expired_appointment)
+            variables = build_call_variables(
+                person, upcoming_appointments, last_expired_appointment, call_ref=call_ref
+            )
 
-        # Each attempt needs its own idempotency key: a retry re-uses this same row, and Edesy
-        # would treat a repeated key as a duplicate of the first call and not ring the phone.
-        # Attempt 1 keeps the plain row id, exactly as before.
-        idempotency_key = (
-            str(schedule.id) if schedule.attempt_number <= 1 else f"{schedule.id}-{schedule.attempt_number}"
+        # Forget the previous attempt's ids before this attempt is placed.
+        await schedule.update(
+            Set(
+                {
+                    CallSchedule.provider: VoiceProvider.sarvam,
+                    CallSchedule.provider_call_id: None,
+                    CallSchedule.provider_conversation_id: None,
+                }
+            )
         )
         try:
-            result = await edesy_client.place_call(
-                agent_id=agent_id,
+            attempt_id = await sarvam_client.place_outbound_call(
+                app_id=app.app_id,
+                app_version=app.version,
                 phone_number=person.phone_number,
-                from_number=settings.edesy_from_number,
-                context=context,
-                variables=variables,
-                idempotency_key=idempotency_key,
+                agent_variables=variables,
+                webhook_url=outbound_webhook_url(str(schedule.id), schedule.attempt_number),
+                webhook_metadata=webhook_metadata(schedule),
             )
-            await schedule.update(
-                Set(
-                    {
-                        CallSchedule.edesy_call_id: result.call_id,
-                        CallSchedule.edesy_conversation_id: result.conversation_id,
-                    }
-                )
-            )
-            dispatched += 1
-            logger.info(
-                "outbound_call_dispatched",
+        except SarvamPlacementUncertainError as exc:
+            # Maybe ringing: never placed a second time automatically (see module docstring).
+            logger.error(
+                "outbound_call_dispatch_uncertain",
                 schedule_id=str(schedule.id),
-                edesy_call_id=result.call_id,
                 attempt=schedule.attempt_number,
+                error=str(exc),
             )
-        except EdesyIntegrationError as exc:
+            continue
+        except SarvamIntegrationError as exc:
             # Not placed at all: retried after a short gap while attempts are left, otherwise
             # marked missed — see call_schedule_repository.retry_or_finalize.
             new_status = await call_schedule_repository.retry_or_finalize(schedule)
@@ -175,6 +163,17 @@ async def dispatch_due_calls_once() -> int:
                 new_status=new_status,
                 error=str(exc),
             )
+            continue
+
+        # Only the attempt id: the webhook may already have stored this attempt's interaction id.
+        await schedule.update(Set({CallSchedule.provider_call_id: attempt_id}))
+        dispatched += 1
+        logger.info(
+            "outbound_call_dispatched",
+            schedule_id=str(schedule.id),
+            attempt_id=attempt_id,
+            attempt=schedule.attempt_number,
+        )
     return dispatched
 
 

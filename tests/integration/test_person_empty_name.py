@@ -34,7 +34,7 @@ def test_clean_person_name_keeps_a_real_name():
     [
         ("+919800000101", "none"),  # what the main prompt tells the agent to send
         ("+919800000102", ""),
-        ("+919800000103", "{{full_name}}"),  # Edesy's unfilled-parameter token
+        ("+919800000103", "{{full_name}}"),  # an unfilled tool-parameter token
         ("+919800000104", None),  # key left out entirely
     ],
 )

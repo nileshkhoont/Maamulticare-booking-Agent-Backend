@@ -29,9 +29,9 @@ class PersonRepository:
         return {str(p.id): p for p in persons}
 
     async def get_by_phone(self, phone_number: str) -> Person | None:
-        """Normalizes before the exact-match lookup — Edesy has been observed sending the same
-        real caller's number both as "+917600181441" and, on a different call, as "7600181441"
-        (see normalize_phone_number's docstring), and this is an exact Person.phone_number
+        """Normalizes before the exact-match lookup — the voice platform sends the same real
+        caller's number in different forms ("+917600181441", "7600181441", and Sarvam's User
+        Identifier "07600181441" — see normalize_phone_number), and this is an exact Person.phone_number
         comparison, so an unnormalized query would silently miss the existing record.
         """
         return await Person.find_one(

@@ -10,7 +10,6 @@ from app.api.v1.endpoints import (
     calls,
     dashboard,
     persons,
-    voice_agent,
     web_enquiries,
     webhooks,
 )
@@ -26,7 +25,6 @@ api_router.include_router(call_schedules.router)
 api_router.include_router(business_config.router)
 api_router.include_router(dashboard.router)
 api_router.include_router(agent_tools.router)
-api_router.include_router(voice_agent.router)
 api_router.include_router(webhooks.router)
 api_router.include_router(web_enquiries.router)
 api_router.include_router(web_enquiries.public_router)

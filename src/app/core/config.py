@@ -1,3 +1,4 @@
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -23,7 +24,7 @@ class Settings(BaseSettings):
         r"|10\.\d{1,3}\.\d{1,3}\.\d{1,3}"
         r"|172\.(1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}):\d+$"
     )
-    # Publicly reachable base URL for THIS backend — Edesy's servers call agent_tools/webhooks
+    # Publicly reachable base URL for THIS backend — Sarvam's servers call agent_tools/webhooks
     # endpoints here, so in any real deployment this must be a public HTTPS URL, not localhost.
     public_base_url: str = "http://localhost:5000"
 
@@ -37,30 +38,45 @@ class Settings(BaseSettings):
     jwt_access_token_expire_minutes: int = 60
     jwt_refresh_token_expire_minutes: int = 60 * 24 * 7
 
-    # Edesy AI Voice Agent (voice-agent.edesy.in)
-    edesy_base_url: str = "https://voice-agent.edesy.in"
-    edesy_api_key: str | None = None
-    edesy_webhook_secret: str | None = None
-    edesy_agent_id: str | None = None
-    # Dedicated Edesy agent for automatic website-enquiry outbound calls (never falls back to
-    # edesy_agent_id — web enquiry calls are skipped when unset).
-    edesy_web_enquiry_agent_id: str | None = None
-    edesy_reminder_agent_id: str | None = None
-    edesy_day_before_agent_id: str | None = None
-    edesy_morning_agent_id: str | None = None
-    # Caller ID (E.164, e.g. "+919876543210") for every outbound call — sent as Edesy's own
-    # `fromNumber` field on POST /api/v1/calls. Optional: when unset, outbound_call_task.py omits
-    # it and Edesy falls back to its own account-level default number, so a missing value never
-    # blocks calls from going out — it's a graceful fallback, not a hard requirement. Strongly
-    # recommended to set it anyway: leaving it unset was root-caused (2026-09-30) to Edesy silently
-    # placing outbound calls from the free trial number shown on the Phone Numbers dashboard page —
-    # NOT the hospital's actual purchased number — despite that purchased number being marked
-    # "default" elsewhere in the same dashboard. Setting this explicitly is what makes the calling
-    # number deterministic and under our control instead of depending on Edesy's own
-    # (observed-unreliable) default resolution.
-    edesy_from_number: str | None = None
+    # Sarvam Samvaad voice agents (apps.sarvam.ai). The org and workspace ids are in the Sarvam
+    # dashboard URL / Settings. The API key is sent as X-API-Key and never leaves this backend.
+    sarvam_base_url: str = "https://apps.sarvam.ai/api"
+    sarvam_org_id: str | None = None
+    sarvam_workspace_id: str | None = None
+    sarvam_api_key: str | None = None
+    # The phone connection outbound calls are placed through, and the number patients see.
+    sarvam_connection_id: str | None = None
+    sarvam_agent_phone_number: str | None = None
+    # One Sarvam agent ("app") per flow, each with the committed version calls must use.
+    # Main: admin-scheduled and callback calls (and inbound). Web enquiry: never falls back to the
+    # main agent — web enquiry calls are skipped when unset. Day-before / morning: reminder calls.
+    sarvam_main_app_id: str | None = None
+    sarvam_main_app_version: int | None = None
+    sarvam_web_enquiry_app_id: str | None = None
+    sarvam_web_enquiry_app_version: int | None = None
+    sarvam_day_before_app_id: str | None = None
+    sarvam_day_before_app_version: int | None = None
+    sarvam_morning_app_id: str | None = None
+    sarvam_morning_app_version: int | None = None
+    # Inbound (deployment) webhooks: Sarvam's own signing secret, including the "whsec_" prefix.
+    sarvam_inbound_webhook_signing_secret: str | None = None
+    # Outbound webhooks are unsigned by Sarvam, so each call's webhook URL carries a token we make
+    # with this secret of our own (integrations/sarvam/webhook_security.py).
+    sarvam_outbound_webhook_token_secret: str | None = None
 
-    # Shared secret Edesy's agent_tools calls must present (not an admin JWT)
+    @field_validator(
+        "sarvam_main_app_version",
+        "sarvam_web_enquiry_app_version",
+        "sarvam_day_before_app_version",
+        "sarvam_morning_app_version",
+        mode="before",
+    )
+    @classmethod
+    def _blank_version_is_unset(cls, value):
+        # An empty "SARVAM_..._APP_VERSION=" line in .env means "not configured", not an error.
+        return None if isinstance(value, str) and not value.strip() else value
+
+    # Shared secret the voice agent's tool calls (agent_tools) must present (not an admin JWT)
     agent_tool_secret: str
 
     # Public website (drplasma.in) -> backend form submissions. The website's SERVER (never the
@@ -102,10 +118,10 @@ class Settings(BaseSettings):
     # reminder_* retry settings below.
     scheduled_call_retry_max_attempts: int = 3
     scheduled_call_retry_gap_minutes: int = 5
-    # Edesy sends no webhook for calls that never connect (cut/declined/not picked up), so a
-    # periodic check asks Edesy for the status of every call still in progress after
-    # CALL_STATUS_CHECK_AFTER_MINUTES, every CALL_STATUS_CHECK_INTERVAL_SECONDS — see
-    # workers/tasks/call_status_check_task.py. Values here are only a fallback for .env.
+    # Backup for a lost webhook: a periodic check looks up, in Sarvam's attempts list, every call
+    # still in progress after CALL_STATUS_CHECK_AFTER_MINUTES, every
+    # CALL_STATUS_CHECK_INTERVAL_SECONDS — see workers/tasks/call_status_check_task.py. Values here
+    # are only a fallback for .env.
     call_status_check_interval_seconds: int = 60
     call_status_check_after_minutes: int = 2
 
@@ -134,7 +150,7 @@ class Settings(BaseSettings):
     # Google Calendar — a one-way, OUTBOUND-ONLY mirror of appointments onto a single dedicated
     # calendar, purely for the doctor's own visibility (see services/google_calendar_sync_service.py).
     # Patients can NEVER book/reschedule/cancel through Google Calendar directly — only via the
-    # Edesy AI phone system above. There is no inbound sync, no webhooks, and no "watch" channel
+    # Sarvam AI phone system above. There is no inbound sync, no webhooks, and no "watch" channel
     # subscriptions of any kind.
     #
     # Auth is a Google Cloud SERVICE ACCOUNT (not OAuth), granted access via plain calendar sharing

@@ -2,7 +2,7 @@ from datetime import datetime
 
 import pymongo
 
-from app.core.constants import CallPurpose, CallScheduleStatus, RequestedBy
+from app.core.constants import CallPurpose, CallScheduleStatus, RequestedBy, VoiceProvider
 from app.db.base import TimestampedDocument
 
 
@@ -21,10 +21,13 @@ class CallSchedule(TimestampedDocument):
     status: CallScheduleStatus = CallScheduleStatus.pending
     attempt_number: int = 1
     created_by: str | None = None  # ref admins._id, null if system/agent-generated
-    edesy_call_id: str | None = None  # set once outbound_call_task places the call with Edesy
-    # Edesy's conversationId for the same call — the key its single-call lookup
-    # (GET /api/v1/calls/{conversationId}) needs; used by workers/tasks/call_status_check_task.py.
-    edesy_conversation_id: str | None = None
+    # Which voice platform placed the latest attempt: "edesy" (migrated) or "sarvam".
+    provider: VoiceProvider | None = None
+    # The platform's id for the latest attempt (Sarvam: attempt_id), set once the call is placed —
+    # how workers/tasks/call_status_check_task.py finds it in Sarvam's attempts list.
+    provider_call_id: str | None = None
+    # The platform's conversation id (Sarvam: interaction_id), once known from the call's result.
+    provider_conversation_id: str | None = None
     # When outbound_call_task claimed this row (pending -> in_progress). The stuck-schedule sweep
     # measures "in progress too long" from THIS, not from updated_at — updated_at is only ever set
     # at creation (nothing bumps it on save), so a call scheduled hours ahead looked "stuck" the
@@ -38,6 +41,7 @@ class CallSchedule(TimestampedDocument):
             pymongo.IndexModel([("status", pymongo.ASCENDING), ("scheduled_at", pymongo.ASCENDING)]),
             pymongo.IndexModel([("person_id", pymongo.ASCENDING)]),
             pymongo.IndexModel([("source_call_id", pymongo.ASCENDING)], sparse=True),
+            pymongo.IndexModel([("provider_call_id", pymongo.ASCENDING)], sparse=True),
             # Unique partial index for reminder schedules to prevent duplicate attempts
             pymongo.IndexModel(
                 [

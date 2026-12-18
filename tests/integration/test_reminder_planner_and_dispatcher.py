@@ -1,8 +1,7 @@
 from datetime import UTC, date, datetime, timedelta
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 
 import pytest
-from httpx import AsyncClient
 
 from app.core.config import settings
 from app.core.constants import (
@@ -11,12 +10,10 @@ from app.core.constants import (
     CallScheduleStatus,
     RequestedBy,
 )
-from app.integrations.edesy.schemas import EdesyPlaceCallResponse
 from app.models.appointment import Appointment
 from app.models.business_config import BusinessConfig
 from app.models.call_schedule import CallSchedule
 from app.models.person import Person
-from app.repositories.call_schedule_repository import call_schedule_repository
 from app.utils.datetime_utils import BUSINESS_TIMEZONE
 from app.workers.tasks.outbound_call_task import dispatch_due_calls_once
 from app.workers.tasks.reminder_dispatch_task import dispatch_reminder_calls_once
@@ -31,10 +28,6 @@ def _ist_dt(d: date, hhmm: str) -> datetime:
 @pytest.fixture(autouse=True)
 def enable_reminders(monkeypatch):
     monkeypatch.setattr(settings, "reminders_enabled", True)
-    monkeypatch.setattr(settings, "edesy_reminder_agent_id", "test-reminder-agent-id")
-    monkeypatch.setattr(settings, "edesy_day_before_agent_id", None)
-    monkeypatch.setattr(settings, "edesy_morning_agent_id", None)
-    monkeypatch.setattr(settings, "edesy_agent_id", "test-normal-agent-id")
     monkeypatch.setattr(settings, "reminder_batch_size", 3)
     monkeypatch.setattr(settings, "reminder_max_concurrent_calls", 3)
     monkeypatch.setattr(settings, "reminder_batch_gap_minutes", 5)
@@ -276,7 +269,7 @@ async def test_sweep_cancels_and_marks_missed():
 
 
 @pytest.mark.asyncio
-async def test_dispatcher_batch_size_concurrency_and_ordering():
+async def test_dispatcher_batch_size_concurrency_and_ordering(fake_sarvam):
     now_utc = datetime.now(UTC)
     now_ist = now_utc.astimezone(BUSINESS_TIMEZONE)
     today_ist = now_ist.date()
@@ -317,28 +310,19 @@ async def test_dispatcher_batch_size_concurrency_and_ordering():
         schedules.append((sched, apt))
 
     # settings.reminder_batch_size = 3, settings.reminder_max_concurrent_calls = 3
-    fake_call_record = EdesyPlaceCallResponse(
-        success=True,
-        call_id="test-sid-123",
-        status="initiated",
-    )
-
-    with patch("app.workers.tasks.reminder_dispatch_task.datetime") as mock_dt, \
-         patch("app.workers.tasks.reminder_dispatch_task.edesy_client.place_call", new_callable=AsyncMock) as mock_place_call:
-
+    with patch("app.workers.tasks.reminder_dispatch_task.datetime") as mock_dt:
         mock_dt.now.return_value = fake_now_utc
         mock_dt.side_effect = lambda *args, **kwargs: datetime(*args, **kwargs)
-        mock_place_call.return_value = fake_call_record
 
         dispatched = await dispatch_reminder_calls_once()
         # Exactly 3 dispatched (batch cap of 3)
         assert dispatched == 3
-        assert mock_place_call.call_count == 3
+        assert len(fake_sarvam.placed) == 3
 
         # Verify ordering:
         # Schedule 0 had attempt_number=2, so Schedules 1, 2, 3 (attempt_number=1) MUST be dispatched first!
         # Schedule 1 had apt 11am, Schedule 2 had apt 12pm, Schedule 3 had apt 1pm
-        called_schedule_ids = [call.kwargs["idempotency_key"] for call in mock_place_call.call_args_list]
+        called_schedule_ids = [p.webhook_metadata["call_schedule_id"] for p in fake_sarvam.placed]
         assert str(schedules[1][0].id) in called_schedule_ids
         assert str(schedules[2][0].id) in called_schedule_ids
         assert str(schedules[3][0].id) in called_schedule_ids
@@ -364,7 +348,7 @@ async def test_dispatcher_batch_size_concurrency_and_ordering():
 
 
 @pytest.mark.asyncio
-async def test_old_dispatcher_ignores_reminder_schedules():
+async def test_old_dispatcher_ignores_reminder_schedules(fake_sarvam):
     now_utc = datetime.now(UTC)
 
     person = Person(full_name="Normal Person", phone_number="+919876543206")
@@ -390,62 +374,79 @@ async def test_old_dispatcher_ignores_reminder_schedules():
     )
     await reminder_sched.insert()
 
-    fake_call_record = EdesyPlaceCallResponse(
-        success=True,
-        call_id="test-sid-normal",
-        status="initiated",
-    )
+    dispatched = await dispatch_due_calls_once()
+    assert dispatched == 1
+    assert len(fake_sarvam.placed) == 1
+    assert fake_sarvam.placed[0].webhook_metadata["call_schedule_id"] == str(normal_sched.id)
+    assert fake_sarvam.placed[0].app_id == "main-app"
 
-    with patch("app.workers.tasks.outbound_call_task.edesy_client.place_call", new_callable=AsyncMock) as mock_place_call:
-        mock_place_call.return_value = fake_call_record
-
-        dispatched = await dispatch_due_calls_once()
-        assert dispatched == 1
-        assert mock_place_call.call_count == 1
-        assert mock_place_call.call_args.kwargs["idempotency_key"] == str(normal_sched.id)
-
-        # Verify reminder schedule was untouched and remains pending
-        rem = await CallSchedule.get(reminder_sched.id)
-        assert rem.status == CallScheduleStatus.pending
+    # Verify reminder schedule was untouched and remains pending
+    rem = await CallSchedule.get(reminder_sched.id)
+    assert rem.status == CallScheduleStatus.pending
 
 
-def test_get_reminder_agent_id_selection_and_fallbacks(monkeypatch):
-    from app.workers.tasks.reminder_dispatch_task import get_reminder_agent_id
+def test_reminder_app_selection(monkeypatch):
+    from app.integrations.sarvam.apps import SarvamApp, app_for_purpose
 
-    # 1. Both dedicated IDs set
-    monkeypatch.setattr(settings, "edesy_day_before_agent_id", "day-agent-111")
-    monkeypatch.setattr(settings, "edesy_morning_agent_id", "morning-agent-222")
-    monkeypatch.setattr(settings, "edesy_reminder_agent_id", "fallback-agent-333")
-    monkeypatch.setattr(settings, "edesy_agent_id", "booking-agent-999")
+    monkeypatch.setattr(settings, "sarvam_day_before_app_id", "day-app-111")
+    monkeypatch.setattr(settings, "sarvam_day_before_app_version", 4)
+    monkeypatch.setattr(settings, "sarvam_morning_app_id", "morning-app-222")
+    monkeypatch.setattr(settings, "sarvam_morning_app_version", 5)
+    monkeypatch.setattr(settings, "sarvam_main_app_id", "main-app-999")
+    monkeypatch.setattr(settings, "sarvam_main_app_version", 6)
 
-    assert get_reminder_agent_id(CallPurpose.appointment_reminder_day_before) == "day-agent-111"
-    assert get_reminder_agent_id(CallPurpose.appointment_reminder_morning) == "morning-agent-222"
-    # Booking agent ID is NEVER used for reminders or other purposes
-    assert get_reminder_agent_id(CallPurpose.admin_scheduled) is None
-    assert get_reminder_agent_id(CallPurpose.person_requested_callback) is None
+    assert app_for_purpose(CallPurpose.appointment_reminder_day_before) == SarvamApp("day-app-111", 4)
+    assert app_for_purpose(CallPurpose.appointment_reminder_morning) == SarvamApp("morning-app-222", 5)
+    # Every non-reminder, non-web-enquiry call uses the main agent.
+    assert app_for_purpose(CallPurpose.admin_scheduled) == SarvamApp("main-app-999", 6)
+    assert app_for_purpose(CallPurpose.person_requested_callback) == SarvamApp("main-app-999", 6)
 
-    # 2. Dedicated IDs unset -> falls back to edesy_reminder_agent_id
-    monkeypatch.setattr(settings, "edesy_day_before_agent_id", None)
-    monkeypatch.setattr(settings, "edesy_morning_agent_id", "")
-
-    assert get_reminder_agent_id(CallPurpose.appointment_reminder_day_before) == "fallback-agent-333"
-    assert get_reminder_agent_id(CallPurpose.appointment_reminder_morning) == "fallback-agent-333"
-
-    # 3. All reminder IDs unset -> None (never uses edesy_agent_id)
-    monkeypatch.setattr(settings, "edesy_reminder_agent_id", None)
-    assert get_reminder_agent_id(CallPurpose.appointment_reminder_day_before) is None
-    assert get_reminder_agent_id(CallPurpose.appointment_reminder_morning) is None
+    # A reminder agent that isn't configured (id or version missing) is never replaced by the main agent.
+    monkeypatch.setattr(settings, "sarvam_day_before_app_id", None)
+    monkeypatch.setattr(settings, "sarvam_morning_app_version", None)
+    assert app_for_purpose(CallPurpose.appointment_reminder_day_before) is None
+    assert app_for_purpose(CallPurpose.appointment_reminder_morning) is None
 
 
 @pytest.mark.asyncio
-async def test_dispatcher_uses_dedicated_agent_ids(monkeypatch):
-    from app.workers.tasks.reminder_dispatch_task import dispatch_reminder_calls_once
+async def test_dispatcher_skips_reminders_whose_agent_is_not_configured(fake_sarvam, monkeypatch):
+    monkeypatch.setattr(settings, "sarvam_day_before_app_id", None)
 
-    monkeypatch.setattr(settings, "edesy_day_before_agent_id", "day-agent-custom")
-    monkeypatch.setattr(settings, "edesy_morning_agent_id", "morning-agent-custom")
-    monkeypatch.setattr(settings, "edesy_reminder_agent_id", "fallback-agent")
-    monkeypatch.setattr(settings, "edesy_agent_id", "booking-agent-main")
+    now_utc = datetime.now(UTC)
+    today_ist = now_utc.astimezone(BUSINESS_TIMEZONE).date()
+    fake_now_utc = _ist_dt(today_ist, "20:15").astimezone(UTC)
 
+    person = Person(full_name="No Agent Person", phone_number="+919876543298")
+    await person.insert()
+    apt = Appointment(
+        person_id=str(person.id),
+        appointment_datetime=fake_now_utc + timedelta(days=1),
+        status=AppointmentStatus.booked,
+        booking_source="inbound_call",
+    )
+    await apt.insert()
+    sched = CallSchedule(
+        person_id=str(person.id),
+        appointment_id=str(apt.id),
+        appointment_datetime=apt.appointment_datetime,
+        scheduled_at=fake_now_utc - timedelta(minutes=5),
+        call_purpose=CallPurpose.appointment_reminder_day_before,
+        requested_by=RequestedBy.system,
+        status=CallScheduleStatus.pending,
+    )
+    await sched.insert()
+
+    with patch("app.workers.tasks.reminder_dispatch_task.datetime") as mock_dt:
+        mock_dt.now.return_value = fake_now_utc
+        mock_dt.side_effect = lambda *args, **kwargs: datetime(*args, **kwargs)
+        assert await dispatch_reminder_calls_once() == 0
+
+    assert fake_sarvam.placed == []
+    assert (await CallSchedule.get(sched.id)).status == CallScheduleStatus.pending
+
+
+@pytest.mark.asyncio
+async def test_dispatcher_uses_dedicated_reminder_agents(fake_sarvam):
     now_utc = datetime.now(UTC)
     now_ist = now_utc.astimezone(BUSINESS_TIMEZONE)
     today_ist = now_ist.date()
@@ -475,32 +476,29 @@ async def test_dispatcher_uses_dedicated_agent_ids(monkeypatch):
     )
     await sched_day.insert()
 
-    fake_call_record = EdesyPlaceCallResponse(
-        success=True, call_id="test-sid-day", conversation_id="test-conv-day", status="initiated"
-    )
-
-    with patch("app.workers.tasks.reminder_dispatch_task.datetime") as mock_dt, \
-         patch("app.workers.tasks.reminder_dispatch_task.edesy_client.place_call", new_callable=AsyncMock) as mock_place_call:
-
+    with patch("app.workers.tasks.reminder_dispatch_task.datetime") as mock_dt:
         mock_dt.now.return_value = fake_now_utc
         mock_dt.side_effect = lambda *args, **kwargs: datetime(*args, **kwargs)
-        mock_place_call.return_value = fake_call_record
 
         dispatched = await dispatch_reminder_calls_once()
         assert dispatched == 1
-        assert mock_place_call.call_count == 1
-        # Confirms day-before agent ID is used, not fallback or booking agent ID
-        assert mock_place_call.call_args.kwargs["agent_id"] == "day-agent-custom"
+        assert len(fake_sarvam.placed) == 1
+        placed_day = fake_sarvam.placed[0]
+        # Confirms the day-before agent is used, not the main agent
+        assert placed_day.app_id == "day-before-app"
+        assert placed_day.app_version == 3
         # The agent receives the exact appointment_id + appointment_datetime it must pass to
         # reschedule_appointment / cancel_appointment, without needing identify_person.
-        sent_vars = mock_place_call.call_args.kwargs["variables"]
+        sent_vars = placed_day.agent_variables
         assert sent_vars["appointment_id"] == str(apt_tomorrow.id)
         assert sent_vars["appointment_datetime"] == apt_tomorrow.appointment_datetime.isoformat()
+        assert sent_vars["call_ref"] == str(sched_day.id)
+        assert placed_day.webhook_metadata == {"call_schedule_id": str(sched_day.id), "attempt_number": 1}
 
-    # Both Edesy ids are saved — the conversationId is what the 1-minute status check looks up.
+    # Sarvam's attempt id is saved — it is what the status check looks up.
     dispatched_day = await CallSchedule.get(sched_day.id)
-    assert dispatched_day.edesy_call_id == "test-sid-day"
-    assert dispatched_day.edesy_conversation_id == "test-conv-day"
+    assert dispatched_day.provider == "sarvam"
+    assert dispatched_day.provider_call_id == placed_day.attempt_id
 
     # Now test morning dispatch (within morning window 09:30)
     fake_morning_ist = _ist_dt(today_ist, "09:30")
@@ -524,16 +522,12 @@ async def test_dispatcher_uses_dedicated_agent_ids(monkeypatch):
     )
     await sched_morning.insert()
 
-    with patch("app.workers.tasks.reminder_dispatch_task.datetime") as mock_dt, \
-         patch("app.workers.tasks.reminder_dispatch_task.edesy_client.place_call", new_callable=AsyncMock) as mock_place_call:
-
+    with patch("app.workers.tasks.reminder_dispatch_task.datetime") as mock_dt:
         mock_dt.now.return_value = fake_morning_utc
         mock_dt.side_effect = lambda *args, **kwargs: datetime(*args, **kwargs)
-        mock_place_call.return_value = fake_call_record
 
         dispatched_morning = await dispatch_reminder_calls_once()
         assert dispatched_morning == 1
-        assert mock_place_call.call_count == 1
-        # Confirms morning agent ID is used, not fallback or booking agent ID
-        assert mock_place_call.call_args.kwargs["agent_id"] == "morning-agent-custom"
-
+        assert len(fake_sarvam.placed) == 2
+        # Confirms the morning agent is used, not the main agent
+        assert fake_sarvam.placed[1].app_id == "morning-app"

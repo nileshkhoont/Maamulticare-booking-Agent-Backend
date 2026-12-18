@@ -2,9 +2,9 @@ import re
 
 E164_PATTERN = re.compile(r"^\+[1-9]\d{6,14}$")
 
-# An Edesy "Custom Function" Request Body is a template like {"full_name": "{{full_name}}"}.
-# When the LLM doesn't fill an optional parameter, Edesy does NOT drop that key — it posts the
-# token through verbatim, so we receive the literal string "{{full_name}}" as if it were a value.
+# A voice agent's tool Request Body is a template like {"full_name": "{{full_name}}"}. When the LLM
+# doesn't fill an optional parameter, the platform may NOT drop that key — Edesy posted the token
+# through verbatim, so we received the literal string "{{full_name}}" as if it were a value.
 # (Proven 2026-09-22: appointment 6ab231d28faf632c4b6b04b4 ended up with notes "Cancelled:
 # {{reason}}", written by our own cancel endpoint from a call whose transcript shows the model
 # passed no `reason` at all; the same mechanism overwrote person 6ab0c5c603797df05d8d31bf's real
@@ -69,6 +69,19 @@ def normalize_phone_number(raw: str) -> str:
         return cleaned
     if re.match(r"^\d{10}$", cleaned):
         return f"+91{cleaned}"
+    # Sarvam's "User Identifier" (the inbound caller's number, sent by the main agent's tools) is
+    # the domestic trunk format: a leading 0 + the 10-digit number, e.g. "07600181441".
+    if re.match(r"^0\d{10}$", cleaned):
+        return f"+91{cleaned[1:]}"
     if re.match(r"^91\d{10}$", cleaned):
         return f"+{cleaned}"
     return cleaned
+
+
+def is_phone_number(raw: str) -> bool:
+    """True when raw, once normalized (normalize_phone_number), is a phone number: '+' and 8-15
+    digits. Sarvam's "User Identifier" is the dashboard user's login email on a browser test call
+    (there is no phone), and normalize_phone_number passes anything it doesn't recognise through
+    unchanged — so a value that fails this must never be used to find or create a Person.
+    """
+    return bool(re.fullmatch(r"\+\d{8,15}", normalize_phone_number(raw)))

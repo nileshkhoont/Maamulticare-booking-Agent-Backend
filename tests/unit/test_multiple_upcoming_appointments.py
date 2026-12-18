@@ -10,7 +10,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from app.core.constants import AppointmentStatus, BookingSource
-from app.integrations.edesy.prompts.call_variables import build_call_variables
+from app.integrations.sarvam.variables import build_call_variables, build_web_enquiry_call_variables
 from app.models.appointment import Appointment
 from app.models.business_config import BusinessConfig
 from app.models.person import Person
@@ -165,9 +165,15 @@ async def test_build_call_variables_includes_identify_person_fields():
     assert variables["appointment_id"] == str(later.id)
     assert variables["appointment_datetime_ist"] == format_ist_human(later.appointment_datetime)
     assert variables["last_past_appointment_datetime_ist"] == ""
-    assert variables["upcoming_appointments_count"] == "2"
     listed = json.loads(variables["upcoming_appointments"])
     assert [a["appointment_id"] for a in listed] == [str(sooner.id), str(later.id)]  # soonest first
+    # The main agent doesn't declare these (Sarvam refuses undeclared variables); only the
+    # web-enquiry agent gets them.
+    assert "appointment_datetime" not in variables
+    assert "upcoming_appointments_count" not in variables
+    web = build_web_enquiry_call_variables(person, [later, sooner])
+    assert web["appointment_datetime"] == later.appointment_datetime.isoformat()
+    assert web["upcoming_appointments_count"] == "2"
 
     expired = Appointment(
         person_id="irrelevant",

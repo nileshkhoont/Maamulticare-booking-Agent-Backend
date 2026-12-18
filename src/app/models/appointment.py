@@ -22,12 +22,12 @@ class Appointment(TimestampedDocument):
     original_appointment_id: str | None = None  # self-ref — reschedule chain
     notes: str | None = None
     created_by_call_id: str | None = None  # ref calls._id — which call resulted in this booking
-    # Edesy's own call id (callSid), captured at booking time from the call-context variable
-    # {{call.sid}} — NOT LLM-supplied, so it's exact and globally unique per call, even for two
-    # concurrent calls with the same person. Purely an internal breadcrumb: call_service.py uses
-    # it for an exact-match correlation to this appointment's real created_by_call_id once the
-    # call.ended webhook creates that Call document; nothing else ever reads it.
-    pending_edesy_call_id: str | None = None
+    # Which call booked this, captured at booking time from values the voice platform fills in —
+    # never LLM-supplied: the call's Interaction ID when the agent's tool sends it (main agent),
+    # otherwise the call_ref variable (the call_schedules id). Purely an internal breadcrumb:
+    # call_service.link_appointment_created_during_call uses it for an exact-match link to this
+    # appointment's real created_by_call_id once the call's webhook creates that Call document.
+    pending_call_ref: str | None = None
 
     # --- Google Calendar sync (one-way, outbound-only — see
     # services/google_calendar_sync_service.py). No inbound direction exists at all, so unlike a

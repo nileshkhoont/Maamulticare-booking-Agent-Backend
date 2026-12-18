@@ -2,7 +2,7 @@ from datetime import datetime
 
 import pymongo
 
-from app.core.constants import CallOutcome, CallStatus, CallType, Direction
+from app.core.constants import CallOutcome, CallStatus, CallType, Direction, VoiceProvider
 from app.db.base import TimestampedDocument
 
 
@@ -18,17 +18,16 @@ class Call(TimestampedDocument):
     duration_seconds: int | None = None
     transcript: str | None = None
     transcript_summary: str | None = None
-    # Pointer to blob storage — not stored in Mongo. Not present in the one real call.ended
-    # payload captured so far (2026-09-17); field name/location unconfirmed until a call with an
-    # actual recording is observed.
+    # Public recording link — only on calls made through Edesy (before the Sarvam switch). Sarvam
+    # calls have none: their recording is streamed by GET /calls/{id}/recording.
     recording_url: str | None = None
-    # The id Edesy returns when a call is placed/received; used to correlate its webhook events
-    # back to this record. (Was `telephony_provider_call_id` in the original schema draft — Edesy
-    # is the one and only telephony/voice provider here, so this is renamed for clarity.)
-    edesy_call_id: str | None = None
-    # Edesy's conversationId (the webhook's call.id) — the key for GET /api/v1/calls/{id}, used to
-    # fill `outcome` in later when the webhook arrived without one (silent / hung-up calls).
-    edesy_conversation_id: str | None = None
+    # Which voice platform handled the call: "edesy" (migrated old calls) or "sarvam".
+    provider: VoiceProvider | None = None
+    # The platform's id for this call attempt (Sarvam: attempt_id; Edesy: callSid).
+    provider_call_id: str | None = None
+    # The platform's id for the conversation (Sarvam: interaction_id — the key for its transcript
+    # and recording; Edesy: conversationId). None for a call that never connected.
+    provider_conversation_id: str | None = None
     outcome: CallOutcome | None = None
 
     class Settings(TimestampedDocument.Settings):
@@ -38,7 +37,8 @@ class Call(TimestampedDocument):
             pymongo.IndexModel([("call_type", pymongo.ASCENDING), ("start_time", pymongo.DESCENDING)]),
             pymongo.IndexModel([("call_status", pymongo.ASCENDING)]),
             pymongo.IndexModel([("appointment_id", pymongo.ASCENDING)]),
-            pymongo.IndexModel([("edesy_call_id", pymongo.ASCENDING)], sparse=True),
+            pymongo.IndexModel([("provider_call_id", pymongo.ASCENDING)], sparse=True),
+            pymongo.IndexModel([("provider_conversation_id", pymongo.ASCENDING)], sparse=True),
             # Supports the admin dashboard's date-wise view + status filters in one query
             pymongo.IndexModel(
                 [

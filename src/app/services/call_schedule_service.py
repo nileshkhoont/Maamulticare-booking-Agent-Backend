@@ -70,8 +70,8 @@ class CallScheduleService:
         # One atomic, conditional write that changes ONLY the status, and only while the row is
         # still pending. If the dispatcher claimed it between the read above and this write, the
         # cancel loses (the phone is already ringing) — and nothing else on the row is touched.
-        # The previous full-document save() could erase the edesy_call_id dispatch had just
-        # stored, so the call.ended webhook couldn't link the call and recorded it as inbound.
+        # The previous full-document save() could erase the call id dispatch had just stored, so
+        # the after-call webhook couldn't link the call and recorded it as inbound.
         cancelled = await CallSchedule.find_one(
             CallSchedule.id == schedule.id,
             CallSchedule.status == CallScheduleStatus.pending,
