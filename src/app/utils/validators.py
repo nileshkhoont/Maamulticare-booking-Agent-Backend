@@ -48,6 +48,27 @@ def clean_person_name(value: str | None) -> str | None:
     return value
 
 
+# What Sarvam's after-call extraction may write when the caller never said a location.
+_NO_LOCATION_WORDS = _NO_NAME_WORDS | {
+    "-", "na", "empty", "blank", "not mentioned", "not stated", "not provided", "not given",
+    "not known", "not specified", "not available",
+}
+LOCATION_MAX_LENGTH = 120
+
+
+def clean_location(value: str | None) -> str | None:
+    """A caller's location as one clean line (at most LOCATION_MAX_LENGTH characters), or None
+    when there is no real location: empty text, an unsubstituted `{{token}}`, or a placeholder
+    such as "none" / "not mentioned"."""
+    value = strip_unresolved_placeholder(value)
+    if value is None:
+        return None
+    value = re.sub(r"\s+", " ", value).replace('"', "").strip(" .,;:")
+    if not value or value.lower() in _NO_LOCATION_WORDS:
+        return None
+    return value[:LOCATION_MAX_LENGTH].strip(" .,;:")
+
+
 def normalize_phone_number(raw: str) -> str:
     """Assumes India (+91) for a bare 10-digit number — every domestic caller/admin-entered
     number this business handles — and otherwise leaves the value alone. Never guesses a country

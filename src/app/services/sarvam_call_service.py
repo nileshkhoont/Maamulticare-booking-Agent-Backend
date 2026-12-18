@@ -88,6 +88,17 @@ def output_variable(name: str, *variable_sets: dict[str, Any] | None) -> str | N
     return None
 
 
+async def save_caller_location(person_id: str | None, *variable_sets: dict[str, Any] | None) -> None:
+    """Saves the after-call `current_location` variable (main and web-enquiry agents) on the
+    patient: the latest location the caller said wins; an empty / "none" value keeps the saved
+    one (person_repository.apply_location_if_given). Reminder agents don't have the variable."""
+    location = output_variable("current_location", *variable_sets)
+    if not location or not person_id:
+        return
+    if await person_repository.apply_location_if_given(person_id, location):
+        logger.info("person_location_saved", person_id=person_id, source="call")
+
+
 def _role(raw: str | None) -> str:
     key = (raw or "").strip().lower()
     return _ROLE_MAP.get(key, key or "user")
@@ -249,6 +260,8 @@ class SarvamCallService:
             await call.save()
             logger.info("call_updated", call_id=str(call.id), attempt_id=payload.attempt_id, call_status=call_status)
 
+        if connected:
+            await save_caller_location(schedule.person_id, variables)
         await self._settle_schedule(schedule, attempt_number, payload, connected, call_status, not_reached)
         await call_service.link_appointment_created_during_call(call, start_time, end_time)
         return call
@@ -358,6 +371,9 @@ class SarvamCallService:
             await call.save()
             logger.info("call_updated", call_id=str(call.id), interaction_id=payload.interaction_id)
 
+        await save_caller_location(
+            call.person_id, payload.output_agent_variables, payload.final_agent_variables
+        )
         await call_service.link_appointment_created_during_call(call, start_time, end_time)
         return call
 

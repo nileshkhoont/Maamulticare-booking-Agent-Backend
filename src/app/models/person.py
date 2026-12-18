@@ -24,6 +24,11 @@ class Person(TimestampedDocument):
     address: Address | None = None
     preferred_language: str | None = None
     notes: str | None = None
+    # Where the patient said they are (e.g. "Nikol, Ahmedabad", "London, UK"), as one line of
+    # text. Saved from Sarvam's after-call `current_location` variable (latest wins) or, only when
+    # still empty, from a website enquiry form. Sent back to the agents as `known_location` so
+    # they don't ask "tame haal kya thi vaat karo chho?" again.
+    current_location: str | None = None
 
     class Settings(TimestampedDocument.Settings):
         name = "persons"

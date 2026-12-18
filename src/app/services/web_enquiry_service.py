@@ -50,10 +50,21 @@ def _new_reference() -> str:
     return "WEB-" + "".join(secrets.choice(_REFERENCE_ALPHABET) for _ in range(6))
 
 
+def _form_location(payload: WebEnquiryCreate) -> str | None:
+    """The form's location and country as one line — "Ahmedabad", "USA", "London, UK" — or None.
+    The country is left out when the location text already names it."""
+    location = (payload.location or "").strip()
+    country = (payload.country or "").strip()
+    if location and country and country.lower() not in location.lower():
+        return f"{location}, {country}"
+    return location or country or None
+
+
 class WebEnquiryService:
     async def submit(self, payload: WebEnquiryCreate) -> tuple[WebEnquiry, str | None]:
         """Saves one website form submission, creates the Person only if the number is new (an
-        existing Person is never modified), and queues the automatic AI call.
+        existing Person is never modified — except that its current_location is filled from the
+        form's location/country while it is still empty), and queues the automatic AI call.
 
         Returns the enquiry and, when the visitor attached files, the one-time upload pass (the
         plain value exists only in this response; only its hash is stored).
@@ -97,6 +108,11 @@ class WebEnquiryService:
             if winner:
                 return winner, None
             raise
+
+        # The only Person field a form may touch, and only while it is still empty (the form is
+        # public — see fill_location_if_empty).
+        if await person_repository.fill_location_if_empty(str(person.id), _form_location(payload)):
+            logger.info("person_location_saved", person_id=str(person.id), source="web_enquiry")
 
         if decision == WebEnquiryCallDecision.scheduled:
             schedule = await self._schedule_call(enquiry, now)

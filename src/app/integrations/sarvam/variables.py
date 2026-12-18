@@ -20,7 +20,8 @@ reschedule/cancel tools re-check the real appointment on the backend anyway.
 
 Sarvam refuses a call (422) that sends a variable the agent doesn't declare, so each builder sends
 only what its agent declares: appointment_datetime and upcoming_appointments_count are declared (and
-used in the prompt) by the web-enquiry agent only, never by the main agent.
+used in the prompt) by the web-enquiry agent only, never by the main agent. known_location (from
+build_call_variables) is declared by both the main and web-enquiry agents, never by the reminders.
 """
 
 import json
@@ -71,6 +72,9 @@ def build_call_variables(
         "call_ref": call_ref,
         "previous_appointment_status": previous_status,
         "previous_appointment_datetime_ist": previous_datetime_ist,
+        # Where the patient said they are on an earlier call (or their first website form) — the
+        # agent skips "tame haal kya thi vaat karo chho?" when this is non-empty.
+        "known_location": person.current_location or "",
     }
     variables.update(_identify_person_variables(upcoming_appointments, last_expired_appointment))
     return variables

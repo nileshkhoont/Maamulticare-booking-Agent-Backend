@@ -376,6 +376,9 @@ async def identify_person(payload: IdentifyPersonRequest) -> ToolResponse:
             # to match whichever one the caller describes, and to reschedule/cancel the correct
             # one when there's more than one. Never guess an id or reuse one from memory.
             "upcoming_appointments": _serialize_upcoming(upcoming),
+            # Where the caller said they are on an earlier call (or their first website form) —
+            # when non-empty the agent does not ask "tame haal kya thi vaat karo chho?" again.
+            "known_location": person.current_location,
         },
     )
 

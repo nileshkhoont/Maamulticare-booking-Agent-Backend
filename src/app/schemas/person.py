@@ -55,5 +55,6 @@ class PersonOut(BaseModel):
     address: Address | None = None
     preferred_language: str | None = None
     notes: str | None = None
+    current_location: str | None = None  # read-only here: saved from calls / the website form
     created_at: datetime
     updated_at: datetime

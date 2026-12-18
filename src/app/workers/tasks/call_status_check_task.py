@@ -12,7 +12,8 @@ list (analytics API), and decided with the same rules as the webhook (services/c
   transcript) decide: nobody reached -> retried / no_response; otherwise completed. If neither is
   known, the person is assumed to have spoken — never re-call someone on a guess.
 
-Only the scheduled call is settled here; the call record itself is written by the webhook alone.
+Only the scheduled call is settled here (plus the caller's after-call `current_location`, saved on
+the patient as the webhook would have); the call record itself is written by the webhook alone.
 Not found yet (the attempts list is cached for 60 s), still ringing / talking, or a Sarvam error ->
 left for the next tick. A row placed without a known attempt_id (an uncertain placement, see
 outbound_call_task.py) is left to its webhook or the stuck sweep (missed_call_retry_task.py).
@@ -44,6 +45,7 @@ from app.services.sarvam_call_service import (
     fetch_transcript_text,
     output_variable,
     patient_silent,
+    save_caller_location,
 )
 from app.workers.celery_app import celery_app
 
@@ -65,6 +67,9 @@ async def _settle_connected(schedule: CallSchedule, attempt: Attempt, app_id: st
         not_reached = not_reached_status(disposition, silent)
     else:
         not_reached = CallStatus.no_answer if silent else None
+
+    # The webhook would have saved this; without one, the attempt's variables carry it.
+    await save_caller_location(schedule.person_id, attempt.agent_variables)
 
     if schedule_result(schedule.call_purpose, not_reached is not None) == "retry":
         return await call_schedule_repository.retry_or_finalize(schedule, CallScheduleStatus.no_response)

@@ -29,6 +29,7 @@ def _to_out(person: Person) -> PersonOut:
         address=person.address,
         preferred_language=person.preferred_language,
         notes=person.notes,
+        current_location=person.current_location,
         created_at=person.created_at,
         updated_at=person.updated_at,
     )

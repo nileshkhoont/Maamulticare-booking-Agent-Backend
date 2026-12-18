@@ -96,6 +96,8 @@ async def test_dispatch_places_due_call_with_expected_payload(fake_sarvam, busin
         "last_past_appointment_datetime_ist": "",
         "upcoming_appointments": "[]",
         "call_ref": str(schedule.id),
+        # No location saved for this person yet (see test_caller_location.py)
+        "known_location": "",
     }
     # Only the web-enquiry agent declares these; Sarvam refuses (422) a call that sends a variable
     # the main agent doesn't declare.

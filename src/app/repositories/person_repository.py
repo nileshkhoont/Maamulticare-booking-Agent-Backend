@@ -4,7 +4,7 @@ from beanie import PydanticObjectId
 
 from app.models.person import Person
 from app.schemas.common import PageParams
-from app.utils.validators import clean_person_name, normalize_phone_number
+from app.utils.validators import clean_location, clean_person_name, normalize_phone_number
 
 
 class PersonRepository:
@@ -57,6 +57,36 @@ class PersonRepository:
             person.full_name = full_name
             await person.save()
         return person
+
+    async def apply_location_if_given(self, person_id: str, location: str | None) -> bool:
+        """Calls (Sarvam's after-call `current_location`): the latest location the caller said
+        wins. No real location (empty / "none" / a `{{token}}`) never clears a saved one. A
+        targeted $set, so it can't overwrite anything else changed on the Person meanwhile.
+        Returns True when something was written."""
+        location = clean_location(location)
+        if not location or not PydanticObjectId.is_valid(person_id):
+            return False
+        result = await Person.find_one(
+            {"_id": PydanticObjectId(person_id), "is_deleted": False, "current_location": {"$ne": location}}
+        ).update({"$set": {"current_location": location}})
+        return bool(getattr(result, "modified_count", 0))
+
+    async def fill_location_if_empty(self, person_id: str, location: str | None) -> bool:
+        """Website enquiry form: saved ONLY when no location is saved yet. The form is public
+        (anyone can type any number), so it must never overwrite an existing location. One
+        conditional update, so a call saving a location at the same moment always wins.
+        Returns True when something was written."""
+        location = clean_location(location)
+        if not location or not PydanticObjectId.is_valid(person_id):
+            return False
+        result = await Person.find_one(
+            {
+                "_id": PydanticObjectId(person_id),
+                "is_deleted": False,
+                "$or": [{"current_location": None}, {"current_location": ""}],
+            }
+        ).update({"$set": {"current_location": location}})
+        return bool(getattr(result, "modified_count", 0))
 
     async def get_or_create_by_phone(self, phone_number: str, full_name: str | None = None) -> Person:
         """Used by the agent tools (identify_person and the booking/callback tools) and by the
