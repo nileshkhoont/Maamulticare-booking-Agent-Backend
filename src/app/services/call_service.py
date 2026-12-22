@@ -1,4 +1,6 @@
+import re
 from datetime import datetime, timedelta
+from typing import Any
 
 from beanie.operators import Set
 
@@ -25,12 +27,82 @@ from app.services.call_outcome_rules import (
     not_reached_status,
     schedule_result,
 )
+from app.utils.validators import clean_city_name
 
 # Slack around the call's own start/end (from Edesy's reported duration) to absorb clock skew
 # between Edesy and this server, and the second or two between the tool call and the webhook.
 _LINK_WINDOW_SLACK = timedelta(minutes=2)
 
 logger = get_logger(__name__)
+
+
+_CITY_IN_SUMMARY_RE = re.compile(
+    r"(?im)(?:^|[\n,|;])\s*(?:city|location|current_location)\s*:\s*([^\n,|;]+)"
+)
+_CITY_EXTRACTION_KEYS = ("city", "location", "current_location")
+
+
+def extract_city_from_mapping(mapping: dict[str, Any] | None) -> str | None:
+    """Return the first cleaned city name across Edesy's supported location field keys."""
+    if not isinstance(mapping, dict):
+        return None
+    for key in _CITY_EXTRACTION_KEYS:
+        raw = mapping.get(key)
+        if isinstance(raw, str):
+            cleaned = clean_city_name(raw)
+            if cleaned:
+                return cleaned
+    return None
+
+
+def extract_city_from_edesy_detail(detail: Any) -> str | None:
+    """Extract city from an Edesy GET call detail response (checking `extraction` first)."""
+    if detail is None:
+        return None
+    for mapping in (
+        getattr(detail, "extraction", None),
+        getattr(detail, "extractedData", None),
+        getattr(detail, "data", None),
+    ):
+        city = extract_city_from_mapping(mapping)
+        if city:
+            return city
+    return None
+
+
+def _extract_structured_city_from_event(event: CallEndedEvent) -> str | None:
+    """Extract city from structured Edesy extraction/data fields on `call.ended`."""
+    nested_extraction = event.data.get("extraction") if isinstance(event.data, dict) else None
+    for mapping in (
+        event.extraction,
+        event.extractedData,
+        event.collectedData,
+        event.data,
+        nested_extraction,
+    ):
+        city = extract_city_from_mapping(mapping)
+        if city:
+            return city
+    return None
+
+
+def _extract_city_from_summary(call_summary: str | None) -> str | None:
+    if call_summary:
+        match = _CITY_IN_SUMMARY_RE.search(call_summary)
+        if match:
+            raw = match.group(1).strip().strip("\"'")
+            cleaned = clean_city_name(raw)
+            if cleaned:
+                return cleaned
+    return None
+
+
+def _extract_city_from_event(event: CallEndedEvent, call_summary: str | None) -> str | None:
+    """Best-effort extraction of caller city/location on call.ended (covers non-booking calls
+    where no booking/callback tool ran): checks Edesy's `extraction` / `data` mappings first,
+    then a structured `city: <value>` / `location: <value>` token inside `call_summary`.
+    """
+    return _extract_structured_city_from_event(event) or _extract_city_from_summary(call_summary)
 
 
 def _patient_silent(event: CallEndedEvent) -> bool:
@@ -144,6 +216,15 @@ class CallService:
             )
         outcome = map_outcome(disposition)
         recording_url = await self._fetch_recording_url(call_sid)
+        structured_city = _extract_structured_city_from_event(event)
+        extraction_synced = bool(structured_city)
+        if structured_city is None and call_status == CallStatus.answered and event.call.id:
+            detail_city = await self._fetch_city_from_edesy(event.call.id, call_sid)
+            if detail_city:
+                structured_city = detail_city
+                extraction_synced = True
+        extracted_city = structured_city or _extract_city_from_summary(real_call_summary)
+        resolved_person = None
 
         if call is None:
             if schedule:
@@ -164,8 +245,8 @@ class CallService:
                 # person by caller phone number.
                 phone = event.call.from_number
                 if phone:
-                    person = await person_repository.get_or_create_by_phone(phone)
-                    person_id = str(person.id)
+                    resolved_person = await person_repository.get_or_create_by_phone(phone)
+                    person_id = str(resolved_person.id)
                 else:
                     logger.error("edesy_webhook_no_person_identifiable", call_sid=call_sid)
                     person_id = "unknown"
@@ -189,6 +270,7 @@ class CallService:
                 edesy_call_id=call_sid,
                 edesy_conversation_id=event.call.id,
                 outcome=outcome,
+                city_extraction_synced=extraction_synced,
             )
             await call.insert()
             logger.info(
@@ -213,8 +295,15 @@ class CallService:
                 call.outcome = outcome
             if recording_url:
                 call.recording_url = recording_url
+            if extraction_synced:
+                call.city_extraction_synced = True
             await call.save()
             logger.info("call_updated", call_id=str(call.id), edesy_call_id=call_sid, call_status=call_status)
+
+        if extracted_city and call.person_id != "unknown":
+            target_person = resolved_person or await person_repository.get_by_id(call.person_id)
+            if target_person is not None:
+                await person_repository.apply_city_if_given(target_person, city=extracted_city)
 
         if schedule:
             if outcome_pending:
@@ -276,6 +365,21 @@ class CallService:
             logger.info("edesy_recording_not_found_in_list", call_sid=call_sid)
             return None
         return match.recordingUrl
+
+    async def _fetch_city_from_edesy(self, conversation_id: str, call_sid: str) -> str | None:
+        """Best-effort fallback when Edesy's `call.ended` webhook omitted `extraction` (e.g.
+        extraction is only returned by GET /api/v1/calls/{conversationId}). Never breaks webhook
+        processing if Edesy is unreachable or returns 404.
+        """
+        try:
+            detail = await edesy_client.get_call(conversation_id)
+        except EdesyIntegrationError:
+            logger.warning("edesy_city_lookup_failed", call_sid=call_sid, conversation_id=conversation_id)
+            return None
+        city = extract_city_from_edesy_detail(detail)
+        if city:
+            logger.info("edesy_city_fetched_from_detail", call_sid=call_sid, conversation_id=conversation_id)
+        return city
 
     async def _link_appointment_created_during_call(
         self, call: Call, start_time: datetime | None, end_time: datetime | None

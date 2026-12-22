@@ -30,6 +30,7 @@ class Call(TimestampedDocument):
     # fill `outcome` in later when the webhook arrived without one (silent / hung-up calls).
     edesy_conversation_id: str | None = None
     outcome: CallOutcome | None = None
+    city_extraction_synced: bool = False
 
     class Settings(TimestampedDocument.Settings):
         name = "calls"

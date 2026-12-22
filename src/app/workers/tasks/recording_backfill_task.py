@@ -22,7 +22,9 @@ from app.core.logging import get_logger
 from app.db.mongodb import close_db, connect_db
 from app.integrations.edesy.client import edesy_client
 from app.models.call import Call
+from app.repositories.person_repository import person_repository
 from app.services.call_outcome_rules import map_outcome, norm
+from app.services.call_service import extract_city_from_edesy_detail
 from app.workers.celery_app import celery_app
 
 logger = get_logger(__name__)
@@ -31,6 +33,12 @@ logger = get_logger(__name__)
 # one (e.g. a very short or failed call) or Edesy's own copy isn't coming; no point polling
 # forever on something that will never resolve.
 GIVE_UP_AFTER_HOURS = 6
+CITY_BACKFILL_WINDOW = timedelta(minutes=20)
+_CITY_EXTRACTION_SETTLE_GRACE = timedelta(minutes=2)
+
+
+def _as_utc(dt: datetime) -> datetime:
+    return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
 
 
 async def fill_missing_outcomes(cutoff: datetime) -> int:
@@ -61,12 +69,60 @@ async def fill_missing_outcomes(cutoff: datetime) -> int:
     return filled
 
 
+async def fill_missing_extracted_cities(now: datetime | None = None) -> int:
+    """Short-window safety net for answered calls whose Edesy Post-Call Extraction arrived
+    shortly after call.ended was processed. Checks each recent answered call at most once
+    once extraction settles (even if the person already had an older/misheard city), and
+    skips if a newer call exists for that person.
+    """
+    reference_now = _as_utc(now or datetime.now(UTC))
+    city_cutoff = reference_now - CITY_BACKFILL_WINDOW
+    settle_cutoff = reference_now - _CITY_EXTRACTION_SETTLE_GRACE
+    recent_answered = await Call.find(
+        Call.call_status == CallStatus.answered,
+        Call.edesy_conversation_id != None,  # noqa: E711
+        {"city_extraction_synced": {"$ne": True}},
+        Call.is_deleted == False,  # noqa: E712
+        Call.created_at >= city_cutoff,
+    ).to_list()
+    filled = 0
+    for call in recent_answered:
+        if not call.person_id or call.person_id == "unknown" or not call.edesy_conversation_id:
+            continue
+        newer_call = await Call.find_one(
+            Call.person_id == call.person_id,
+            Call.is_deleted == False,  # noqa: E712
+            Call.created_at > call.created_at,
+        )
+        if newer_call is not None:
+            await call.update(Set({Call.city_extraction_synced: True}))
+            continue
+        try:
+            detail = await edesy_client.get_call(call.edesy_conversation_id)
+        except EdesyIntegrationError:
+            logger.warning("city_backfill_lookup_failed", call_id=str(call.id))
+            continue
+        city = extract_city_from_edesy_detail(detail)
+        if not city:
+            if detail is not None and _as_utc(call.created_at) <= settle_cutoff:
+                await call.update(Set({Call.city_extraction_synced: True}))
+            continue
+        person = await person_repository.get_by_id(call.person_id)
+        if person is not None:
+            await person_repository.apply_city_if_given(person, city=city)
+            filled += 1
+            logger.info("city_backfilled", call_id=str(call.id), person_id=call.person_id, city=city)
+        await call.update(Set({Call.city_extraction_synced: True}))
+    return filled
+
+
 async def backfill_missing_recordings_once() -> int:
     """Core sweep logic — assumes the DB is already connected. Shared by the standalone Celery
     task below and by workers/inprocess_scheduler.py. Returns how many recordings it filled.
     """
     cutoff = datetime.now(UTC) - timedelta(hours=GIVE_UP_AFTER_HOURS)
     await fill_missing_outcomes(cutoff)
+    await fill_missing_extracted_cities()
     # Every call that connected can have a recording — incl. ones where nobody was reached
     # (silent pick-up, voicemail, line busy, failed mid-call).
     missing = await Call.find(

@@ -24,6 +24,7 @@ def _to_out(call: Call, person: Person | None = None) -> CallOut:
         person_id=call.person_id,
         person_full_name=person.full_name if person else None,
         person_phone_number=person.phone_number if person else None,
+        person_city=person.address.city if person and person.address else None,
         appointment_id=call.appointment_id,
         call_type=call.call_type,
         direction=call.direction,

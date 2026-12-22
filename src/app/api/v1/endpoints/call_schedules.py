@@ -25,6 +25,7 @@ def _to_out(schedule: CallSchedule, person: Person | None = None) -> CallSchedul
         person_id=schedule.person_id,
         person_full_name=person.full_name if person else None,
         person_phone_number=person.phone_number if person else None,
+        person_city=person.address.city if person and person.address else None,
         appointment_id=schedule.appointment_id,
         scheduled_at=schedule.scheduled_at,
         call_purpose=schedule.call_purpose,

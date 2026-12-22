@@ -54,6 +54,13 @@ async def edesy_webhook(request: Request) -> Message:
         # Already logged (with the full payload) inside parse_webhook_event.
         return Message(detail="ok")
 
+    logger.info(
+        "edesy_call_ended_webhook_shape",
+        call_sid=event.call.callSid,
+        payload_keys=sorted(payload.keys()),
+        has_extraction=bool(event.extraction),
+        has_data=bool(event.data),
+    )
     await call_service.handle_call_ended(event)
     return Message(detail="ok")
 

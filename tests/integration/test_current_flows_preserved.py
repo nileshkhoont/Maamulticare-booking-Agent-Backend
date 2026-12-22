@@ -110,6 +110,7 @@ async def test_dispatch_places_due_call_with_expected_payload(edesy_agent, busin
     }
     assert kwargs["variables"] == {
         "person_name": "Asha",
+        "person_city": "",
         "phone_number": "+919800000001",
         "previous_appointment_status": "none",
         "previous_appointment_datetime_ist": "",

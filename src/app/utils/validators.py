@@ -48,6 +48,19 @@ def clean_person_name(value: str | None) -> str | None:
     return value
 
 
+def clean_city_name(value: str | None, max_len: int = 120) -> str | None:
+    """Normalizes a caller-stated or form-submitted city/location, returning None when blank,
+    an unsubstituted `{{token}}`, or a placeholder word such as "none" / "unknown".
+    """
+    value = strip_unresolved_placeholder(value)
+    if value is None:
+        return None
+    value = re.sub(r"\s+", " ", value).strip().strip(".,;!?").strip()
+    if not value or value.lower() in _NO_NAME_WORDS:
+        return None
+    return value[:max_len].strip() or None
+
+
 def normalize_phone_number(raw: str) -> str:
     """Assumes India (+91) for a bare 10-digit number — every domestic caller/admin-entered
     number this business handles — and otherwise leaves the value alone. Never guesses a country

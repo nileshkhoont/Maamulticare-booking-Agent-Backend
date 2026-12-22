@@ -83,6 +83,7 @@ async def _resolve_person_for_call(
     phone_number: str,
     edesy_call_id: str | None,
     full_name: str | None = None,
+    city: str | None = None,
     *,
     overwrite_existing_name: bool = True,
 ) -> Person:
@@ -134,11 +135,13 @@ async def _resolve_person_for_call(
                         payload_phone_number=phone_number,
                     )
                 if overwrite_existing_name:
-                    return await person_repository.apply_name_if_given(person, full_name)
+                    person = await person_repository.apply_name_if_given(person, full_name)
+                    return await person_repository.apply_city_if_given(person, city=city)
                 return person
 
     if overwrite_existing_name:
-        return await person_repository.get_or_create_by_phone(phone_number, full_name)
+        person = await person_repository.get_or_create_by_phone(phone_number, full_name)
+        return await person_repository.apply_city_if_given(person, city=city)
 
     existing = await person_repository.get_by_phone(phone_number)
     if existing is not None:
@@ -308,6 +311,7 @@ async def identify_person(payload: IdentifyPersonRequest) -> ToolResponse:
         data={
             "person_id": str(person.id),
             "full_name": person.full_name,
+            "city": person.address.city if person.address else None,
             "has_active_appointment": bool(upcoming),
             "appointment_id": str(most_recently_booked.id) if most_recently_booked else None,
             "appointment_datetime": (
@@ -413,12 +417,13 @@ class BookAppointmentRequest(BaseModel):
     # same update-if-different logic identify_person already uses. Optional: omitted or None
     # leaves the existing name untouched.
     full_name: OptionalToolStr = None
+    city: OptionalToolStr = None
 
 
 @router.post("/book-appointment", response_model=ToolResponse)
 async def book_appointment(payload: BookAppointmentRequest) -> ToolResponse:
     person = await _resolve_person_for_call(
-        payload.phone_number, payload.edesy_call_id, payload.full_name
+        payload.phone_number, payload.edesy_call_id, payload.full_name, payload.city
     )
     # This tool is used on BOTH directions of call. A call we placed ourselves has a call_schedules
     # row keyed by this edesy_call_id (written at dispatch time, before the call existed), so its
@@ -477,12 +482,13 @@ class RescheduleAppointmentRequest(BaseModel):
     expected_appointment_datetime: OptionalToolDateTime = None
     edesy_call_id: OptionalToolStr = None  # same reasoning as BookAppointmentRequest.edesy_call_id
     full_name: OptionalToolStr = None  # same reasoning as BookAppointmentRequest.full_name
+    city: OptionalToolStr = None
 
 
 @router.post("/reschedule-appointment", response_model=ToolResponse)
 async def reschedule_appointment(payload: RescheduleAppointmentRequest) -> ToolResponse:
     person = await _resolve_person_for_call(
-        payload.phone_number, payload.edesy_call_id, payload.full_name
+        payload.phone_number, payload.edesy_call_id, payload.full_name, payload.city
     )
 
     appointment_id, early_response = await _resolve_appointment_id_or_disambiguate(
@@ -607,6 +613,7 @@ class LogCallbackRequest(BaseModel):
     source_call_id: OptionalToolStr = None
     appointment_id: OptionalToolStr = None
     full_name: OptionalToolStr = None  # same reasoning as BookAppointmentRequest.full_name
+    city: OptionalToolStr = None
     edesy_call_id: OptionalToolStr = None  # same reasoning as BookAppointmentRequest.edesy_call_id
 
 
@@ -625,7 +632,7 @@ async def log_callback_request(payload: LogCallbackRequest) -> ToolResponse:
         )
 
     person = await _resolve_person_for_call(
-        payload.phone_number, payload.edesy_call_id, payload.full_name
+        payload.phone_number, payload.edesy_call_id, payload.full_name, payload.city
     )
     try:
         schedule = await callback_service.create_callback(

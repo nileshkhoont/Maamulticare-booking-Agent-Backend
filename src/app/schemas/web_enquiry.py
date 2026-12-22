@@ -250,6 +250,7 @@ class WebEnquiryOut(BaseModel):
     consent_at: datetime
     person_id: str
     person_created: bool
+    person_city: str | None = None
     call_decision: WebEnquiryCallDecision
     call_schedule_id: str | None = None
     call_status: CallScheduleStatus | None = None

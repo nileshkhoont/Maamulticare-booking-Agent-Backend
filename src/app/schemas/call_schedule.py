@@ -23,6 +23,7 @@ class CallScheduleOut(BaseModel):
     person_id: str
     person_full_name: str | None = None
     person_phone_number: str | None = None
+    person_city: str | None = None
     appointment_id: str | None = None
     scheduled_at: datetime
     call_purpose: CallPurpose

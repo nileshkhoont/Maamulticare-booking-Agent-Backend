@@ -97,6 +97,9 @@ class CallEndedEvent(BaseModel):
     agent: AgentInfo | None = None
     outcome: OutcomeInfo | None = None
     data: dict[str, Any] | None = None
+    extraction: dict[str, Any] | None = None
+    extractedData: dict[str, Any] | None = None
+    collectedData: dict[str, Any] | None = None
     transcript: list[TranscriptTurnPayload] = []
     # The human-readable summary the agent passed as the `call_summary` argument to Edesy's own
     # end_call function (e.g. "Caller booked an appointment for neck pain on Oct 3rd at 12 PM

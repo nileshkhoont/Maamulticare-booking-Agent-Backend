@@ -109,6 +109,9 @@ class EdesyCallDetail(BaseModel):
     disposition: str | None = None
     endDisposition: str | None = None
     endTime: str | None = None
+    extraction: dict[str, Any] | None = None
+    extractedData: dict[str, Any] | None = None
+    data: dict[str, Any] | None = None
 
 
 class EdesyCallListResponse(BaseModel):

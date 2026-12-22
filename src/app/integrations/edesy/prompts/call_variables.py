@@ -63,6 +63,7 @@ def build_call_variables(
 
     variables = {
         "person_name": person.full_name or "",
+        "person_city": (person.address.city if person.address and person.address.city else ""),
         "phone_number": person.phone_number,
         "previous_appointment_status": previous_status,
         "previous_appointment_datetime_ist": previous_datetime_ist,

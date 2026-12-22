@@ -18,11 +18,12 @@ from app.core.exceptions import RateLimitedError
 from app.core.logging import get_logger
 from app.core.web_enquiry_auth import hash_ip
 from app.models.call_schedule import CallSchedule
-from app.models.person import Person
+from app.models.person import Address, Person
 from app.models.web_enquiry import WebEnquiry
 from app.repositories.person_repository import person_repository
 from app.schemas.web_enquiry import WebEnquiryCreate
 from app.services.audit_service import audit_service
+from app.utils.validators import clean_city_name
 
 logger = get_logger(__name__)
 
@@ -131,17 +132,34 @@ class WebEnquiryService:
                 raise RateLimitedError("Too many requests")
 
     async def _get_or_create_person(self, payload: WebEnquiryCreate) -> tuple[Person, bool]:
-        """An existing Person is returned untouched — no name, email or any other change."""
+        """An existing Person's name/email is returned untouched, while address.city/country is
+        updated whenever the website submission carries a location/country.
+        """
         person = await person_repository.get_by_phone(payload.phone_number)
         if person:
+            person = await person_repository.apply_city_if_given(
+                person, city=payload.location, country=payload.country
+            )
             return person, False
-        person = Person(full_name=payload.full_name, phone_number=payload.phone_number, email=payload.email)
+
+        city = clean_city_name(payload.location)
+        country = clean_city_name(payload.country, max_len=80)
+        address = Address(city=city, country=country) if (city or country) else None
+        person = Person(
+            full_name=payload.full_name,
+            phone_number=payload.phone_number,
+            email=payload.email,
+            address=address,
+        )
         try:
             await person.insert()
         except DuplicateKeyError:
-            # Created by a parallel request (or call) in the meantime — use that one, unchanged.
+            # Created by a parallel request (or call) in the meantime — use that one.
             existing = await person_repository.get_by_phone(payload.phone_number)
             if existing:
+                existing = await person_repository.apply_city_if_given(
+                    existing, city=payload.location, country=payload.country
+                )
                 return existing, False
             raise
         return person, True

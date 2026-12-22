@@ -34,6 +34,7 @@ def _to_out(appointment: Appointment, person: Person | None = None) -> Appointme
         person_id=appointment.person_id,
         person_full_name=person.full_name if person else None,
         person_phone_number=person.phone_number if person else None,
+        person_city=person.address.city if person and person.address else None,
         appointment_datetime=appointment.appointment_datetime,
         duration_minutes=appointment.duration_minutes,
         status=appointment.status,
@@ -107,7 +108,8 @@ async def get_appointment(appointment_id: str, _: Admin = Depends(get_current_ad
     appointment = await appointment_repository.get_by_id(appointment_id)
     if appointment is None:
         raise NotFoundError("Appointment not found")
-    return _to_out(appointment)
+    person = await person_repository.get_by_id(appointment.person_id)
+    return _to_out(appointment, person)
 
 
 @router.post("", response_model=AppointmentOut, status_code=201)

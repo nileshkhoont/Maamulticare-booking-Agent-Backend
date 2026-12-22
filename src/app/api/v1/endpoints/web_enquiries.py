@@ -14,8 +14,10 @@ from app.core.exceptions import AppError, NotFoundError
 from app.core.web_enquiry_auth import verify_web_signature
 from app.models.admin import Admin
 from app.models.call_schedule import CallSchedule
+from app.models.person import Person
 from app.models.web_enquiry import WebEnquiry
 from app.repositories.call_schedule_repository import call_schedule_repository
+from app.repositories.person_repository import person_repository
 from app.schemas.common import Page, PageParams
 from app.schemas.web_enquiry import WebEnquiryAccepted, WebEnquiryCreate, WebEnquiryOut
 from app.services.web_enquiry_file_service import PREVIEWABLE, file_path, web_enquiry_file_service
@@ -116,7 +118,9 @@ async def upload_web_enquiry_file(request: Request):
 router = APIRouter(prefix="/web-enquiries", tags=["web_enquiries"])
 
 
-def _to_out(enquiry: WebEnquiry, schedule: CallSchedule | None) -> WebEnquiryOut:
+def _to_out(
+    enquiry: WebEnquiry, schedule: CallSchedule | None, person: Person | None = None
+) -> WebEnquiryOut:
     return WebEnquiryOut(
         **enquiry.model_dump(
             exclude={
@@ -131,6 +135,7 @@ def _to_out(enquiry: WebEnquiry, schedule: CallSchedule | None) -> WebEnquiryOut
             }
         ),
         id=str(enquiry.id),
+        person_city=person.address.city if person and person.address else None,
         call_status=schedule.status if schedule else None,
         call_scheduled_at=schedule.scheduled_at if schedule else None,
     )
@@ -138,7 +143,9 @@ def _to_out(enquiry: WebEnquiry, schedule: CallSchedule | None) -> WebEnquiryOut
 
 @router.get("", response_model=Page[WebEnquiryOut])
 async def list_web_enquiries(
-    q: str | None = Query(default=None, max_length=100, description="Search by name or phone number"),
+    q: str | None = Query(
+        default=None, max_length=100, description="Search by name, phone number, or city"
+    ),
     form_type: WebEnquiryFormType | None = Query(default=None),
     date_from: datetime | None = Query(default=None, description="created_at >= (inclusive)"),
     date_to: datetime | None = Query(default=None, description="created_at <= (inclusive)"),
@@ -147,10 +154,18 @@ async def list_web_enquiries(
 ) -> Page[WebEnquiryOut]:
     conditions: list = [WebEnquiry.is_deleted == False]  # noqa: E712
     if q:
-        escaped = re.escape(q.strip())
-        conditions.append(
-            {"$or": [{"full_name": {"$regex": escaped, "$options": "i"}}, {"phone_number": {"$regex": escaped}}]}
-        )
+        cleaned_q = q.strip()
+        escaped = re.escape(cleaned_q)
+        or_clauses: list[dict] = [
+            {"full_name": {"$regex": escaped, "$options": "i"}},
+            {"phone_number": {"$regex": escaped}},
+            {"location": {"$regex": escaped, "$options": "i"}},
+            {"country": {"$regex": escaped, "$options": "i"}},
+        ]
+        matching_person_ids = await person_repository.find_ids_matching(cleaned_q)
+        if matching_person_ids:
+            or_clauses.append({"person_id": {"$in": matching_person_ids}})
+        conditions.append({"$or": or_clauses})
     if form_type:
         conditions.append(WebEnquiry.form_type == form_type)
     if date_from or date_to:
@@ -167,7 +182,12 @@ async def list_web_enquiries(
 
     schedule_ids = {e.call_schedule_id for e in items if e.call_schedule_id}
     schedules = {sid: await call_schedule_repository.get_by_id(sid) for sid in schedule_ids}
-    return build_page([_to_out(e, schedules.get(e.call_schedule_id or "")) for e in items], total, page)
+    persons = await person_repository.get_many_by_ids({e.person_id for e in items})
+    return build_page(
+        [_to_out(e, schedules.get(e.call_schedule_id or ""), persons.get(e.person_id)) for e in items],
+        total,
+        page,
+    )
 
 
 @router.get("/{enquiry_id}", response_model=WebEnquiryOut)
@@ -176,7 +196,8 @@ async def get_web_enquiry(enquiry_id: str, _: Admin = Depends(get_current_admin)
     if enquiry is None or enquiry.is_deleted:
         raise NotFoundError("Web enquiry not found")
     schedule = await call_schedule_repository.get_by_id(enquiry.call_schedule_id) if enquiry.call_schedule_id else None
-    return _to_out(enquiry, schedule)
+    person = await person_repository.get_by_id(enquiry.person_id)
+    return _to_out(enquiry, schedule, person)
 
 
 @router.get("/{enquiry_id}/files/{file_id}")

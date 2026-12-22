@@ -2,9 +2,9 @@ import re
 
 from beanie import PydanticObjectId
 
-from app.models.person import Person
+from app.models.person import Address, Person
 from app.schemas.common import PageParams
-from app.utils.validators import clean_person_name, normalize_phone_number
+from app.utils.validators import clean_city_name, clean_person_name, normalize_phone_number
 
 
 class PersonRepository:
@@ -58,6 +58,33 @@ class PersonRepository:
             await person.save()
         return person
 
+    async def apply_city_if_given(
+        self,
+        person: Person,
+        city: str | None = None,
+        country: str | None = None,
+    ) -> Person:
+        """Updates person.address.city (and optional country) when a real non-empty value is
+        provided, preserving all other existing Address fields.
+        """
+        cleaned_city = clean_city_name(city)
+        cleaned_country = clean_city_name(country, max_len=80)
+        if not cleaned_city and not cleaned_country:
+            return person
+
+        addr = person.address.model_copy() if person.address else Address()
+        changed = False
+        if cleaned_city and addr.city != cleaned_city:
+            addr.city = cleaned_city
+            changed = True
+        if cleaned_country and addr.country != cleaned_country:
+            addr.country = cleaned_country
+            changed = True
+        if changed:
+            person.address = addr
+            await person.save()
+        return person
+
     async def get_or_create_by_phone(self, phone_number: str, full_name: str | None = None) -> Person:
         """Used by the agent tools (identify_person and the booking/callback tools) and by the
         inbound call.ended webhook. A new person with no real name yet is stored with full_name
@@ -77,17 +104,19 @@ class PersonRepository:
 
     @staticmethod
     def _name_or_phone_filter(query: str) -> dict:
-        """Case-insensitive substring match on full_name OR phone_number — deliberately plain
-        $regex, not $text: $text does whole-word/stemmed matching only ("Harsh" matches, "Har"
-        does not), which made the admin search bars across Calls/Appointments/Schedule feel dead
-        until a full name was typed (2026-10-01). $regex with no anchors matches live, on every
-        keystroke, anywhere in the name — same substring behavior phone_number already had.
+        """Case-insensitive substring match on full_name, phone_number, or address.city —
+        deliberately plain $regex, not $text: $text does whole-word/stemmed matching only ("Harsh"
+        matches, "Har" does not), which made the admin search bars across Calls/Appointments/
+        Schedule feel dead until a full name was typed (2026-10-01). $regex with no anchors matches
+        live, on every keystroke, anywhere in the name/city — same substring behavior phone_number
+        already had.
         """
         escaped = re.escape(query)
         return {
             "$or": [
                 {"full_name": {"$regex": escaped, "$options": "i"}},
                 {"phone_number": {"$regex": escaped}},
+                {"address.city": {"$regex": escaped, "$options": "i"}},
             ]
         }
 
