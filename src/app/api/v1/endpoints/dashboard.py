@@ -49,6 +49,9 @@ async def get_dashboard_stats(_: Admin = Depends(get_current_admin)) -> Dashboar
     no_response = await CallSchedule.find(
         CallSchedule.is_deleted == False, CallSchedule.status == CallScheduleStatus.no_response  # noqa: E712
     ).count()
+    red_flag_calls = await Call.find(
+        Call.is_deleted == False, Call.is_emergency == True  # noqa: E712
+    ).count()
 
     return DashboardStats(
         booked_appointments=booked,
@@ -61,4 +64,5 @@ async def get_dashboard_stats(_: Admin = Depends(get_current_admin)) -> Dashboar
         agent_scheduled_calls=agent_scheduled,
         missed_calls=missed,
         no_response_calls=no_response,
+        red_flag_calls=red_flag_calls,
     )

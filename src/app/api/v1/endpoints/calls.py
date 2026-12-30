@@ -29,6 +29,7 @@ def _to_out(call: Call, person: Person | None = None) -> CallOut:
         person_id=call.person_id,
         person_full_name=person.full_name if person else None,
         person_phone_number=person.phone_number if person else None,
+        person_current_location=person.current_location if person else None,
         appointment_id=call.appointment_id,
         call_type=call.call_type,
         direction=call.direction,
@@ -43,6 +44,7 @@ def _to_out(call: Call, person: Person | None = None) -> CallOut:
         provider_call_id=call.provider_call_id,
         provider_conversation_id=call.provider_conversation_id,
         outcome=call.outcome,
+        is_emergency=bool(call.is_emergency),
         created_at=call.created_at,
     )
 
@@ -54,17 +56,30 @@ async def list_calls(
     call_type: CallType | None = Query(default=None),
     call_status: CallStatus | None = Query(default=None),
     outcome: CallOutcome | None = Query(default=None),
+    is_emergency: bool | None = Query(default=None),
+    location: str | None = Query(default=None, description="Filter by person location"),
     person_id: str | None = Query(default=None),
-    q: str | None = Query(default=None, description="Search by person name or phone number"),
+    q: str | None = Query(default=None, description="Search by person name, phone number or location"),
     page: PageParams = Depends(get_page_params),
     _: Admin = Depends(get_current_admin),
 ) -> Page[CallOut]:
     """Admin Call Management: date-wise list with type/status/outcome filters (PDF §2.2)."""
     person_ids: list[str] | None = None
     if q:
-        person_ids = await person_repository.find_ids_matching(q)
+        person_ids = await person_repository.find_ids_matching(q, include_location=True)
         if not person_ids:
             return build_page([], 0, page)
+    if location and location.strip():
+        location_ids = await person_repository.find_ids_matching_location(location.strip())
+        if not location_ids:
+            return build_page([], 0, page)
+        if person_ids is None:
+            person_ids = location_ids
+        else:
+            location_id_set = set(location_ids)
+            person_ids = [pid for pid in person_ids if pid in location_id_set]
+            if not person_ids:
+                return build_page([], 0, page)
 
     items, total = await call_repository.list_filtered(
         page,
@@ -73,6 +88,7 @@ async def list_calls(
         call_type=call_type,
         call_status=call_status,
         outcome=outcome,
+        is_emergency=is_emergency,
         person_id=person_id,
         person_ids=person_ids,
     )

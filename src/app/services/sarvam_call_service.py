@@ -38,6 +38,7 @@ from app.integrations.sarvam.schemas import (
 from app.models.appointment import Appointment
 from app.models.call import Call
 from app.models.call_schedule import CallSchedule
+from app.models.web_enquiry import WebEnquiry
 from app.repositories.call_repository import call_repository
 from app.repositories.call_schedule_repository import call_schedule_repository
 from app.repositories.person_repository import person_repository
@@ -86,6 +87,25 @@ def output_variable(name: str, *variable_sets: dict[str, Any] | None) -> str | N
         if value is not None and str(value).strip():
             return str(value).strip()
     return None
+
+
+def parse_is_emergency(value: Any) -> bool:
+    """Parses Sarvam's post-call `is_emergency` output variable (Enum "true"/"false" or bool)."""
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return False
+    return str(value).strip().lower() in {"true", "yes", "1"}
+
+
+async def _web_enquiry_has_red_flags(call_schedule_id: str) -> bool:
+    """True when ANY non-deleted website enquiry linked to this call schedule ticked red_flags."""
+    flagged = await WebEnquiry.find_one(
+        WebEnquiry.call_schedule_id == call_schedule_id,
+        WebEnquiry.is_deleted == False,  # noqa: E712
+        {"red_flags.0": {"$exists": True}},
+    )
+    return flagged is not None
 
 
 async def save_caller_location(person_id: str | None, *variable_sets: dict[str, Any] | None) -> None:
@@ -222,6 +242,16 @@ class SarvamCallService:
         if connected and not norm(disposition):
             logger.info("sarvam_disposition_missing", attempt_id=payload.attempt_id)
 
+        sarvam_is_emergency = (
+            parse_is_emergency(output_variable("is_emergency", variables)) if connected else False
+        )
+        web_form_red_flag = (
+            await _web_enquiry_has_red_flags(str(schedule.id))
+            if schedule.call_purpose == CallPurpose.web_enquiry
+            else False
+        )
+        is_emergency = sarvam_is_emergency or web_form_red_flag
+
         call = await call_repository.get_by_provider_call_id(payload.attempt_id)
         if call is None:
             call = Call(
@@ -240,6 +270,7 @@ class SarvamCallService:
                 provider_call_id=payload.attempt_id,
                 provider_conversation_id=payload.interaction_id,
                 outcome=outcome,
+                is_emergency=is_emergency,
             )
             await call.insert()
             logger.info(
@@ -248,15 +279,18 @@ class SarvamCallService:
                 attempt_id=payload.attempt_id,
                 call_status=call_status,
                 outcome=outcome,
+                is_emergency=is_emergency,
             )
         else:
-            # A repeated delivery of the same webhook: refresh, but never wipe a value with None.
+            # A repeated delivery of the same webhook: refresh, but never wipe a value with None
+            # or clear an already-True emergency flag.
             call.call_status = call_status
             call.duration_seconds = duration if duration is not None else call.duration_seconds
             call.transcript = transcript or call.transcript
             call.transcript_summary = summary or call.transcript_summary
             call.provider_conversation_id = payload.interaction_id or call.provider_conversation_id
             call.outcome = outcome or call.outcome
+            call.is_emergency = bool(call.is_emergency or is_emergency)
             await call.save()
             logger.info("call_updated", call_id=str(call.id), attempt_id=payload.attempt_id, call_status=call_status)
 
@@ -335,6 +369,9 @@ class SarvamCallService:
             "call_summary", payload.output_agent_variables, payload.final_agent_variables
         )
         outcome = map_outcome(disposition)
+        is_emergency = parse_is_emergency(
+            output_variable("is_emergency", payload.output_agent_variables, payload.final_agent_variables)
+        )
 
         call = (
             await call_repository.get_by_provider_conversation_id(payload.interaction_id)
@@ -361,13 +398,21 @@ class SarvamCallService:
                 provider=VoiceProvider.sarvam,
                 provider_conversation_id=payload.interaction_id,
                 outcome=outcome,
+                is_emergency=is_emergency,
             )
             await call.insert()
-            logger.info("call_recorded", call_id=str(call.id), interaction_id=payload.interaction_id, call_type="inbound")
+            logger.info(
+                "call_recorded",
+                call_id=str(call.id),
+                interaction_id=payload.interaction_id,
+                call_type="inbound",
+                is_emergency=is_emergency,
+            )
         else:
             call.transcript = transcript or call.transcript
             call.transcript_summary = summary or call.transcript_summary
             call.outcome = outcome or call.outcome
+            call.is_emergency = bool(call.is_emergency or is_emergency)
             await call.save()
             logger.info("call_updated", call_id=str(call.id), interaction_id=payload.interaction_id)
 

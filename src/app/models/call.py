@@ -29,6 +29,9 @@ class Call(TimestampedDocument):
     # and recording; Edesy: conversationId). None for a call that never connected.
     provider_conversation_id: str | None = None
     outcome: CallOutcome | None = None
+    # True when Sarvam's post-call `is_emergency` variable flagged an emergency, or (for a
+    # web_enquiry call) when any linked WebEnquiry form had `red_flags` ticked.
+    is_emergency: bool = False
 
     class Settings(TimestampedDocument.Settings):
         name = "calls"
@@ -39,6 +42,7 @@ class Call(TimestampedDocument):
             pymongo.IndexModel([("appointment_id", pymongo.ASCENDING)]),
             pymongo.IndexModel([("provider_call_id", pymongo.ASCENDING)], sparse=True),
             pymongo.IndexModel([("provider_conversation_id", pymongo.ASCENDING)], sparse=True),
+            pymongo.IndexModel([("is_emergency", pymongo.ASCENDING)]),
             # Supports the admin dashboard's date-wise view + status filters in one query
             pymongo.IndexModel(
                 [

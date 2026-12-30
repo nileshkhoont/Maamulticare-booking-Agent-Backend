@@ -32,6 +32,7 @@ class CallRepository:
         call_type: CallType | None = None,
         call_status: CallStatus | None = None,
         outcome: CallOutcome | None = None,
+        is_emergency: bool | None = None,
         person_id: str | None = None,
         person_ids: list[str] | None = None,
     ) -> tuple[list[Call], int]:
@@ -42,6 +43,11 @@ class CallRepository:
             conditions.append(Call.call_status == call_status)
         if outcome:
             conditions.append(Call.outcome == outcome)
+        if is_emergency is True:
+            conditions.append(Call.is_emergency == True)  # noqa: E712
+        elif is_emergency is False:
+            # Handle legacy documents saved before is_emergency existed.
+            conditions.append({"is_emergency": {"$ne": True}})
         if person_id:
             conditions.append(Call.person_id == person_id)
         if person_ids is not None:

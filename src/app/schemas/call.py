@@ -12,6 +12,7 @@ class CallOut(BaseModel):
     person_id: str
     person_full_name: str | None = None
     person_phone_number: str | None = None
+    person_current_location: str | None = None
     appointment_id: str | None = None
     call_type: CallType
     direction: Direction
@@ -27,6 +28,7 @@ class CallOut(BaseModel):
     provider_call_id: str | None = None
     provider_conversation_id: str | None = None
     outcome: CallOutcome | None = None
+    is_emergency: bool = False
     created_at: datetime
 
 
@@ -36,6 +38,8 @@ class CallFilterParams(BaseModel):
     call_type: CallType | None = None
     call_status: CallStatus | None = None
     outcome: CallOutcome | None = None
+    is_emergency: bool | None = None
+    location: str | None = None
     person_id: str | None = None
 
 
@@ -50,6 +54,7 @@ class DashboardStats(BaseModel):
     agent_scheduled_calls: int
     missed_calls: int
     no_response_calls: int = 0
+    red_flag_calls: int = 0
 
 
 class ToolResponse(BaseModel):

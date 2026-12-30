@@ -58,6 +58,7 @@ CALLS_VALIDATOR = {
             "direction": {"enum": ["inbound", "outbound"]},
             "call_status": {"enum": ["answered", "missed", "failed", "busy", "no_answer", "line_busy"]},
             "provider": {"enum": ["edesy", "sarvam", None]},
+            "is_emergency": {"bsonType": "bool"},
             "outcome": {
                 "enum": [
                     "success",
