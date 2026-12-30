@@ -138,15 +138,34 @@ class PersonRepository:
         )
         return items, total
 
-    async def find_ids_matching(self, query: str) -> list[str]:
+    async def find_ids_matching(self, query: str, *, include_location: bool = False) -> list[str]:
         """Same regex match as search() above, but returns every matching id unpaginated — used
         by the calls/appointments/call-schedules list endpoints to search "by person" (they only
         store person_id, not a denormalized name/phone) by first resolving the query to a set of
         person ids and then filtering their own collection with {"person_id": {"$in": ...}}.
+        When include_location=True (used by /calls only), also matches current_location.
         """
+        match_filter = self._name_or_phone_filter(query)
+        if include_location:
+            escaped = re.escape(query)
+            match_filter = {
+                "$or": [
+                    *match_filter["$or"],
+                    {"current_location": {"$regex": escaped, "$options": "i"}},
+                ]
+            }
         persons = await Person.find(
             Person.is_deleted == False,  # noqa: E712
-            self._name_or_phone_filter(query),
+            match_filter,
+        ).to_list()
+        return [str(p.id) for p in persons]
+
+    async def find_ids_matching_location(self, location: str) -> list[str]:
+        """Case-insensitive substring match against current_location (used by GET /calls)."""
+        escaped = re.escape(location)
+        persons = await Person.find(
+            Person.is_deleted == False,  # noqa: E712
+            {"current_location": {"$regex": escaped, "$options": "i"}},
         ).to_list()
         return [str(p.id) for p in persons]
 
