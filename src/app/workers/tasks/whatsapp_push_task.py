@@ -24,8 +24,12 @@ async def push_pending_whatsapp_notifications_once() -> int:
     if not settings.meta_whatsapp_notifications_enabled:
         logger.warning("whatsapp_push_skipped", reason="META_WHATSAPP_NOTIFICATIONS_ENABLED is false")
         return 0
-    if not settings.meta_whatsapp_access_token or not settings.meta_whatsapp_phone_number_id:
-        logger.warning("whatsapp_push_skipped", reason="META_WHATSAPP_ACCESS_TOKEN/PHONE_NUMBER_ID not configured")
+    if not settings.whatsapp_credentials_present:
+        logger.warning(
+            "whatsapp_push_skipped",
+            reason="credentials not configured",
+            provider=settings.whatsapp_provider,
+        )
         return 0
 
     pending = await appointment_repository.list_pending_whatsapp_notifications()

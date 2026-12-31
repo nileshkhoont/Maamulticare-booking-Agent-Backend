@@ -44,6 +44,8 @@ from app.core.exceptions import WhatsAppIntegrationError
 from app.core.logging import get_logger
 from app.db.base import utcnow
 from app.integrations.whatsapp.client import whatsapp_client
+from app.integrations.whatsapp.interakt_client import interakt_client
+from app.integrations.whatsapp.schemas import WhatsAppSendResult
 from app.models.appointment import Appointment
 from app.models.business_config import BusinessConfig
 from app.repositories.person_repository import person_repository
@@ -57,6 +59,12 @@ _TEMPLATE_NAMES: dict[WhatsAppNotificationType, str] = {
     WhatsAppNotificationType.booked: "appointment_booked_v1",
     WhatsAppNotificationType.rescheduled: "appointment_rescheduled_v1",
     WhatsAppNotificationType.cancelled: "appointment_cancelled_v1",
+}
+
+_INTERAKT_TEMPLATE_NAMES: dict[WhatsAppNotificationType, str] = {
+    WhatsAppNotificationType.booked: "appointment_confirmation",
+    WhatsAppNotificationType.rescheduled: "appointment_rescheduled",
+    WhatsAppNotificationType.cancelled: "appointment_cancelled",
 }
 
 # Status rank used to decide whether a status webhook event is forward progress (ignore a
@@ -81,13 +89,34 @@ class WhatsAppNotificationService:
         # E.164, e.g. "+919876543210").
         return phone_number.lstrip("+")
 
-    def _format_datetime(self, dt_utc: datetime, timezone: str) -> str:
+    def _localize(self, dt_utc: datetime, timezone: str) -> datetime:
         try:
-            localized = dt_utc.astimezone(ZoneInfo(timezone))
+            return dt_utc.astimezone(ZoneInfo(timezone))
         except ZoneInfoNotFoundError:
             logger.warning("whatsapp_invalid_timezone", timezone=timezone)
-            localized = dt_utc.astimezone(ZoneInfo(_DEFAULT_TIMEZONE))
-        return localized.strftime("%d %b %Y, %I:%M %p")
+            return dt_utc.astimezone(ZoneInfo(_DEFAULT_TIMEZONE))
+
+    async def _send(
+        self,
+        notification_type: WhatsAppNotificationType,
+        phone_number: str,
+        name: str,
+        local_time: datetime,
+    ) -> WhatsAppSendResult:
+        if settings.whatsapp_provider == "interakt":
+            # The Interakt templates take date and time as two separate variables.
+            return await interakt_client.send_template_message(
+                phone_number=phone_number,
+                template_name=_INTERAKT_TEMPLATE_NAMES[notification_type],
+                language_code=settings.interakt_template_language_code,
+                body_values=[name, local_time.strftime("%d %b %Y"), local_time.strftime("%I:%M %p")],
+            )
+        return await whatsapp_client.send_template_message(
+            to=self._format_phone(phone_number),
+            template_name=_TEMPLATE_NAMES[notification_type],
+            language_code=settings.meta_whatsapp_template_language_code,
+            body_parameters=[name, local_time.strftime("%d %b %Y, %I:%M %p")],
+        )
 
     # --- Outbound: app -> WhatsApp (called only by whatsapp_push_task's sweep) ---
 
@@ -128,15 +157,12 @@ class WhatsAppNotificationService:
                     f"Person {claimed.person_id} not found for WhatsApp notification"
                 )
 
-            template_name = _TEMPLATE_NAMES[claimed.whatsapp_notification_type]
             timezone = await self._resolve_timezone()
-            formatted_datetime = self._format_datetime(ensure_utc(claimed.appointment_datetime), timezone)
-
-            result = await whatsapp_client.send_template_message(
-                to=self._format_phone(person.phone_number),
-                template_name=template_name,
-                language_code=settings.meta_whatsapp_template_language_code,
-                body_parameters=[person.full_name or person.phone_number, formatted_datetime],
+            result = await self._send(
+                claimed.whatsapp_notification_type,
+                person.phone_number,
+                person.full_name or person.phone_number,
+                self._localize(ensure_utc(claimed.appointment_datetime), timezone),
             )
 
             await self._finish_claim(

@@ -22,6 +22,11 @@ os.environ.setdefault("SARVAM_INBOUND_WEBHOOK_SIGNING_SECRET", "whsec_test-inbou
 os.environ.setdefault("SARVAM_OUTBOUND_WEBHOOK_TOKEN_SECRET", "test-outbound-token-secret")
 os.environ.setdefault("GOOGLE_SERVICE_ACCOUNT_JSON", "")
 os.environ.setdefault("GOOGLE_CALENDAR_ID", "test-calendar-id@group.calendar.google.com")
+# Pinned so the tests never follow a developer's .env to the real Interakt account.
+os.environ["WHATSAPP_PROVIDER"] = "meta"
+os.environ["INTERAKT_API_KEY"] = "test-interakt-key"
+os.environ["INTERAKT_WEBHOOK_SECRET"] = "test-interakt-secret"
+os.environ["INTERAKT_TEMPLATE_LANGUAGE_CODE"] = "en"
 os.environ.setdefault("META_WHATSAPP_ACCESS_TOKEN", "test-whatsapp-token")
 os.environ.setdefault("META_WHATSAPP_PHONE_NUMBER_ID", "test-phone-number-id")
 os.environ.setdefault("META_WHATSAPP_APP_SECRET", "test-whatsapp-app-secret")

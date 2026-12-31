@@ -3,7 +3,7 @@ from pydantic import ValidationError
 
 from app.core.config import settings
 from app.core.logging import get_logger
-from app.core.webhook_security import verify_meta_signature
+from app.core.webhook_security import verify_interakt_signature, verify_meta_signature
 from app.integrations.sarvam.schemas import InboundWebhookPayload, OutboundWebhookPayload
 from app.integrations.sarvam.webhook_security import verify_inbound_signature, verify_outbound_token
 from app.repositories.call_schedule_repository import call_schedule_repository
@@ -151,4 +151,49 @@ async def whatsapp_webhook(request: Request) -> Message:
                     message_id=message_id, new_status=event_status, error_detail=error_detail
                 )
 
+    return Message(detail="ok")
+
+
+_INTERAKT_STATUS_EVENTS = {
+    "message_api_sent": "sent",
+    "message_api_delivered": "delivered",
+    "message_api_read": "read",
+    "message_api_failed": "failed",
+}
+
+
+@router.post("/interakt", response_model=Message)
+async def interakt_webhook(request: Request) -> Message:
+    """Receives Interakt's webhook deliveries. Only the delivery status of messages sent through
+    Interakt's API is used; patient replies and other events are ignored (patients' replies are
+    read by staff in the Interakt inbox). As with Meta above, anything we can't read is logged
+    and still answered 200, because Interakt disables a webhook that keeps failing.
+    """
+    raw_body = await request.body()
+
+    if not verify_interakt_signature(raw_body, request.headers.get("Interakt-Signature")):
+        logger.warning("interakt_webhook_unauthorized")
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid webhook signature")
+
+    try:
+        payload = await request.json()
+        event_status = _INTERAKT_STATUS_EVENTS.get(payload.get("type"))
+        if event_status is None:
+            return Message(detail="ok")
+        message = payload["data"]["message"]
+        message_id = message["id"]
+        error_detail = message.get("channel_failure_reason")
+    except (ValueError, KeyError, TypeError, AttributeError):
+        logger.warning("interakt_webhook_unreadable", body=raw_body[:2000])
+        return Message(detail="ok")
+
+    if not isinstance(message_id, str) or not message_id:
+        logger.warning("interakt_webhook_unreadable", body=raw_body[:2000])
+        return Message(detail="ok")
+
+    await whatsapp_notification_service.process_status_webhook_event(
+        message_id=message_id,
+        new_status=event_status,
+        error_detail=str(error_detail) if error_detail else None,
+    )
     return Message(detail="ok")

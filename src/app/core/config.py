@@ -1,3 +1,5 @@
+from typing import Literal
+
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -219,8 +221,27 @@ class Settings(BaseSettings):
     # whatsapp_notification_status=pending to send.
     meta_whatsapp_push_poll_interval_seconds: int = 30
 
+    # Which service sends the patient's WhatsApp notifications. "meta" uses the META_WHATSAPP_*
+    # settings above; "interakt" uses the INTERAKT_* settings below. The kill switch and poll
+    # interval above apply to both.
+    whatsapp_provider: Literal["meta", "interakt"] = "meta"
+    # Interakt > Settings > Developer Settings. Interakt labels the API key "Secret Key".
+    interakt_api_key: str | None = None
+    # The secret entered under "Configure Webhook" in Interakt, used to verify the
+    # Interakt-Signature header on POST /api/v1/webhooks/interakt.
+    interakt_webhook_secret: str | None = None
+    # Must match the language the Interakt templates were approved in.
+    interakt_template_language_code: str = "en"
+
     @property
-    def meta_whatsapp_configured(self) -> bool:
+    def whatsapp_credentials_present(self) -> bool:
+        """True when the selected provider has the settings it needs to send."""
+        if self.whatsapp_provider == "interakt":
+            return bool(self.interakt_api_key)
+        return bool(self.meta_whatsapp_access_token and self.meta_whatsapp_phone_number_id)
+
+    @property
+    def whatsapp_configured(self) -> bool:
         """True once WhatsApp notifications are both enabled and have the two settings the push
         sweep actually needs to send anything (see workers/tasks/whatsapp_push_task.py's own
         early-exit guard, which checks the same thing). Used by appointment_service.py to decide
@@ -228,11 +249,7 @@ class Settings(BaseSettings):
         is false means no backlog accumulates during an unconfigured window, so there's nothing
         to send a flood of stale confirmations for once you do configure it.
         """
-        return bool(
-            self.meta_whatsapp_notifications_enabled
-            and self.meta_whatsapp_access_token
-            and self.meta_whatsapp_phone_number_id
-        )
+        return self.meta_whatsapp_notifications_enabled and self.whatsapp_credentials_present
 
 
 settings = Settings()

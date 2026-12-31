@@ -1,0 +1,75 @@
+"""Sends an approved WhatsApp template through Interakt's public API (POST /v1/public/message/).
+Used instead of client.py (Meta's Cloud API) when WHATSAPP_PROVIDER=interakt.
+"""
+
+import httpx
+import phonenumbers
+
+from app.core.config import settings
+from app.core.exceptions import WhatsAppIntegrationError
+from app.core.logging import get_logger
+from app.integrations.whatsapp.schemas import WhatsAppSendResult
+
+logger = get_logger(__name__)
+
+_SEND_URL = "https://api.interakt.ai/v1/public/message/"
+
+
+class InteraktClient:
+    def _split_phone(self, phone_number: str) -> tuple[str, str]:
+        """Interakt takes the country code and the national number separately; we store E.164."""
+        try:
+            parsed = phonenumbers.parse(phone_number, None)
+        except phonenumbers.NumberParseException as exc:
+            raise WhatsAppIntegrationError(f"Unreadable phone number {phone_number}: {exc}") from exc
+        return f"+{parsed.country_code}", phonenumbers.national_significant_number(parsed)
+
+    async def send_template_message(
+        self, phone_number: str, template_name: str, language_code: str, body_values: list[str]
+    ) -> WhatsAppSendResult:
+        if not settings.interakt_api_key:
+            raise WhatsAppIntegrationError("INTERAKT_API_KEY is not configured")
+
+        country_code, national_number = self._split_phone(phone_number)
+        body = {
+            "countryCode": country_code,
+            "phoneNumber": national_number,
+            "type": "Template",
+            "template": {
+                "name": template_name,
+                "languageCode": language_code,
+                "bodyValues": body_values,
+            },
+        }
+        headers = {"Authorization": f"Basic {settings.interakt_api_key}"}
+        logger.info("interakt_send_template_request", to=phone_number, template_name=template_name)
+
+        # No retry, for the same reason as the Meta client: there is no idempotency key, so
+        # retrying after an ambiguous timeout could message the patient twice.
+        try:
+            async with httpx.AsyncClient(timeout=30.0) as client:
+                response = await client.post(_SEND_URL, json=body, headers=headers)
+        except httpx.RequestError as exc:
+            logger.error("interakt_request_error", error=str(exc))
+            raise WhatsAppIntegrationError(f"Interakt API request failed: {exc}") from exc
+
+        try:
+            payload = response.json()
+        except ValueError:
+            payload = None
+        if (
+            response.status_code >= 400
+            or not isinstance(payload, dict)
+            or not payload.get("result")
+            or not payload.get("id")
+        ):
+            logger.error("interakt_request_failed", status_code=response.status_code, body=response.text)
+            raise WhatsAppIntegrationError(
+                f"Interakt API returned {response.status_code}: {response.text}"
+            )
+
+        logger.info("interakt_send_template_response", to=phone_number, message_id=payload["id"])
+        return WhatsAppSendResult(message_id=payload["id"])
+
+
+interakt_client = InteraktClient()

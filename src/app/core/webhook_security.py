@@ -22,3 +22,17 @@ def verify_meta_signature(raw_body: bytes, signature_header: str | None) -> bool
         candidate = candidate.split("=", 1)[1]
 
     return hmac.compare_digest(expected, candidate)
+
+
+def verify_interakt_signature(raw_body: bytes, signature_header: str | None) -> bool:
+    """Verifies Interakt's `Interakt-Signature` header: HMAC-SHA256 over the raw request body,
+    keyed with the webhook secret, `sha256=<hex>` prefixed.
+    """
+    if not signature_header or not settings.interakt_webhook_secret:
+        return False
+
+    expected = "sha256=" + hmac.new(
+        settings.interakt_webhook_secret.encode("utf-8"), raw_body, hashlib.sha256
+    ).hexdigest()
+
+    return hmac.compare_digest(expected.encode("utf-8"), signature_header.strip().encode("utf-8"))

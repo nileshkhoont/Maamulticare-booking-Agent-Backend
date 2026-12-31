@@ -64,15 +64,15 @@ class AppointmentService:
             # Queued for workers/tasks/google_calendar_push_task.py's sweep to push to Google Calendar.
             google_calendar_sync_status=GoogleCalendarSyncStatus.pending,
             # Queued for workers/tasks/whatsapp_push_task.py's sweep to WhatsApp the patient — but
-            # only while WhatsApp is actually configured (see Settings.meta_whatsapp_configured).
+            # only while WhatsApp is actually configured (see Settings.whatsapp_configured).
             # Left None while it's not, rather than queued as pending, so no backlog accumulates
             # during an unconfigured window for a later sweep to blast out all at once, stale, the
             # moment it does get configured.
             whatsapp_notification_type=(
-                WhatsAppNotificationType.booked if settings.meta_whatsapp_configured else None
+                WhatsAppNotificationType.booked if settings.whatsapp_configured else None
             ),
             whatsapp_notification_status=(
-                WhatsAppNotificationStatus.pending if settings.meta_whatsapp_configured else None
+                WhatsAppNotificationStatus.pending if settings.whatsapp_configured else None
             ),
         )
         try:
@@ -127,10 +127,10 @@ class AppointmentService:
             # patient gets exactly one message, not also a confusing second one — see
             # services/whatsapp_notification_service.py's module docstring.
             whatsapp_notification_type=(
-                WhatsAppNotificationType.rescheduled if settings.meta_whatsapp_configured else None
+                WhatsAppNotificationType.rescheduled if settings.whatsapp_configured else None
             ),
             whatsapp_notification_status=(
-                WhatsAppNotificationStatus.pending if settings.meta_whatsapp_configured else None
+                WhatsAppNotificationStatus.pending if settings.whatsapp_configured else None
             ),
         )
 
@@ -224,13 +224,13 @@ class AppointmentService:
             # (this method) — reschedule_existing's internal old-row cancellation does NOT call
             # this method, so it never sets these fields (see that method's comment).
             Appointment.whatsapp_notification_type: (
-                WhatsAppNotificationType.cancelled if settings.meta_whatsapp_configured else None
+                WhatsAppNotificationType.cancelled if settings.whatsapp_configured else None
             ),
             Appointment.whatsapp_notification_status: (
-                WhatsAppNotificationStatus.pending if settings.meta_whatsapp_configured else None
+                WhatsAppNotificationStatus.pending if settings.whatsapp_configured else None
             ),
         }
-        if settings.meta_whatsapp_configured:
+        if settings.whatsapp_configured:
             # A NEW message is being queued on this row, so the previous message's send state is
             # cleared. Without this, the "booked" confirmation's message id left on the row made
             # the push sweep treat the cancellation as already sent — so a patient whose booking
