@@ -27,6 +27,8 @@ os.environ["WHATSAPP_PROVIDER"] = "meta"
 os.environ["INTERAKT_API_KEY"] = "test-interakt-key"
 os.environ["INTERAKT_WEBHOOK_SECRET"] = "test-interakt-secret"
 os.environ["INTERAKT_TEMPLATE_LANGUAGE_CODE"] = "en"
+os.environ["CHATBOT_ENABLED"] = "false"
+os.environ["SARVAM_CHAT_API_KEY"] = "test-sarvam-chat-key"
 os.environ.setdefault("META_WHATSAPP_ACCESS_TOKEN", "test-whatsapp-token")
 os.environ.setdefault("META_WHATSAPP_PHONE_NUMBER_ID", "test-phone-number-id")
 os.environ.setdefault("META_WHATSAPP_APP_SECRET", "test-whatsapp-app-secret")

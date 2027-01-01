@@ -4,6 +4,7 @@ from app.models.audit_log import AuditLog
 from app.models.business_config import BusinessConfig
 from app.models.call import Call
 from app.models.call_schedule import CallSchedule
+from app.models.chatbot_message import ChatbotMessage
 from app.models.person import Person
 from app.models.web_enquiry import WebEnquiry
 
@@ -16,6 +17,7 @@ DOCUMENT_MODELS = [
     Call,
     AuditLog,
     WebEnquiry,
+    ChatbotMessage,
 ]
 
 __all__ = [
@@ -27,5 +29,6 @@ __all__ = [
     "Call",
     "AuditLog",
     "WebEnquiry",
+    "ChatbotMessage",
     "DOCUMENT_MODELS",
 ]

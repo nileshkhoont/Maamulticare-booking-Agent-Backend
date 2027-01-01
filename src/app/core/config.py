@@ -233,6 +233,12 @@ class Settings(BaseSettings):
     # Must match the language the Interakt templates were approved in.
     interakt_template_language_code: str = "en"
 
+    # WhatsApp question-and-answer chatbot (services/chatbot_service.py). Off by default.
+    chatbot_enabled: bool = False
+    # Key for Sarvam's text chat API (dashboard.sarvam.ai), not the Samvaad voice agent key.
+    sarvam_chat_api_key: str | None = None
+    chatbot_model: str = "sarvam-105b-conversations"
+
     @property
     def whatsapp_credentials_present(self) -> bool:
         """True when the selected provider has the settings it needs to send."""

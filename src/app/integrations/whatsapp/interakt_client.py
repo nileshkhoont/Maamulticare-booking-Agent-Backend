@@ -41,8 +41,30 @@ class InteraktClient:
                 "bodyValues": body_values,
             },
         }
-        headers = {"Authorization": f"Basic {settings.interakt_api_key}"}
         logger.info("interakt_send_template_request", to=phone_number, template_name=template_name)
+        payload = await self._post(body)
+        logger.info("interakt_send_template_response", to=phone_number, message_id=payload["id"])
+        return WhatsAppSendResult(message_id=payload["id"])
+
+    async def send_text_message(self, phone_number: str, text: str) -> None:
+        """A free-form reply. WhatsApp allows it only within 24 hours of the patient's last
+        message, which is always the case for the chatbot.
+        """
+        if not settings.interakt_api_key:
+            raise WhatsAppIntegrationError("INTERAKT_API_KEY is not configured")
+        country_code, national_number = self._split_phone(phone_number)
+        await self._post(
+            {
+                "countryCode": country_code,
+                "phoneNumber": national_number,
+                "type": "Text",
+                "data": {"message": text},
+            },
+            require_id=False,
+        )
+
+    async def _post(self, body: dict, require_id: bool = True) -> dict:
+        headers = {"Authorization": f"Basic {settings.interakt_api_key}"}
 
         # No retry, for the same reason as the Meta client: there is no idempotency key, so
         # retrying after an ambiguous timeout could message the patient twice.
@@ -61,15 +83,13 @@ class InteraktClient:
             response.status_code >= 400
             or not isinstance(payload, dict)
             or not payload.get("result")
-            or not payload.get("id")
+            or (require_id and not payload.get("id"))
         ):
             logger.error("interakt_request_failed", status_code=response.status_code, body=response.text)
             raise WhatsAppIntegrationError(
                 f"Interakt API returned {response.status_code}: {response.text}"
             )
-
-        logger.info("interakt_send_template_response", to=phone_number, message_id=payload["id"])
-        return WhatsAppSendResult(message_id=payload["id"])
+        return payload
 
 
 interakt_client = InteraktClient()

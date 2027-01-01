@@ -1,4 +1,4 @@
-from fastapi import APIRouter, HTTPException, Query, Request, Response, status
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, Request, Response, status
 from pydantic import ValidationError
 
 from app.core.config import settings
@@ -8,6 +8,7 @@ from app.integrations.sarvam.schemas import InboundWebhookPayload, OutboundWebho
 from app.integrations.sarvam.webhook_security import verify_inbound_signature, verify_outbound_token
 from app.repositories.call_schedule_repository import call_schedule_repository
 from app.schemas.common import Message
+from app.services.chatbot_service import chatbot_service
 from app.services.sarvam_call_service import sarvam_call_service
 from app.services.whatsapp_notification_service import whatsapp_notification_service
 
@@ -162,11 +163,30 @@ _INTERAKT_STATUS_EVENTS = {
 }
 
 
+def _queue_chatbot_reply(payload: dict, background_tasks: BackgroundTasks) -> None:
+    """Answered after the response is sent: Interakt expects its 200 within 3 seconds. Only a
+    patient's own text message is answered; photos, voice notes and our own messages are not.
+    """
+    try:
+        data = payload["data"]
+        message = data["message"]
+        if message["chat_message_type"] != "CustomerMessage" or message["message_content_type"] != "Text":
+            return
+        phone_number = data["customer"]["channel_phone_number"]
+        message_id = message["id"]
+        text = message["message"]
+    except (KeyError, TypeError):
+        logger.warning("interakt_incoming_message_unreadable")
+        return
+    if all(isinstance(value, str) and value.strip() for value in (phone_number, message_id, text)):
+        background_tasks.add_task(chatbot_service.handle_incoming, phone_number, message_id, text)
+
+
 @router.post("/interakt", response_model=Message)
-async def interakt_webhook(request: Request) -> Message:
-    """Receives Interakt's webhook deliveries. Only the delivery status of messages sent through
-    Interakt's API is used; patient replies and other events are ignored (patients' replies are
-    read by staff in the Interakt inbox). As with Meta above, anything we can't read is logged
+async def interakt_webhook(request: Request, background_tasks: BackgroundTasks) -> Message:
+    """Receives Interakt's webhook deliveries: the delivery status of messages sent through
+    Interakt's API, and patients' messages for the chatbot (see services/chatbot_service.py).
+    Other events are ignored. Patients' messages also still appear in the Interakt inbox. As with Meta above, anything we can't read is logged
     and still answered 200, because Interakt disables a webhook that keeps failing.
     """
     raw_body = await request.body()
@@ -177,6 +197,9 @@ async def interakt_webhook(request: Request) -> Message:
 
     try:
         payload = await request.json()
+        if payload.get("type") == "message_received":
+            _queue_chatbot_reply(payload, background_tasks)
+            return Message(detail="ok")
         event_status = _INTERAKT_STATUS_EVENTS.get(payload.get("type"))
         if event_status is None:
             return Message(detail="ok")
