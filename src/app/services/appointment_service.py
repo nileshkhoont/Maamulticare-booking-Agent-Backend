@@ -88,7 +88,9 @@ class AppointmentService:
         notes: str | None = None,
         created_by_call_id: str | None = None,
         pending_call_ref: str | None = None,
+        booking_source: BookingSource | None = None,
     ) -> Appointment:
+        """booking_source is how the NEW time was set. Left out, the old row's source is kept."""
         existing = await appointment_repository.get_by_id(appointment_id)
         if existing is None or existing.status not in (
             AppointmentStatus.booked,
@@ -114,7 +116,7 @@ class AppointmentService:
             appointment_datetime=new_appointment_datetime,
             duration_minutes=existing.duration_minutes,
             status=AppointmentStatus.rescheduled,
-            booking_source=existing.booking_source,
+            booking_source=booking_source or existing.booking_source,
             original_appointment_id=str(existing.id),
             notes=notes or existing.notes,
             created_by_call_id=created_by_call_id,

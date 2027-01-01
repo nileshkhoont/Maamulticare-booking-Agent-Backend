@@ -12,11 +12,13 @@ import json
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
+from beanie.operators import Push
+
 from app.core.constants import BookingSource
 from app.core.exceptions import AppError
 from app.core.logging import get_logger
 from app.db.base import utcnow
-from app.models.appointment import Appointment
+from app.models.appointment import Appointment, ChatEvent
 from app.models.chatbot_message import ChatbotMessage
 from app.models.person import Person
 from app.repositories.person_repository import person_repository
@@ -188,6 +190,7 @@ class ChatbotTools:
             current = {str(a.id): a for a in await self._upcoming()}
             if appointment_id not in current:
                 return _failed("That is not one of this patient's upcoming appointments.")
+            existing = current[appointment_id]
             key = {"appointment_id": appointment_id}
             if name == "reschedule_appointment":
                 when = _parse_datetime(arguments["new_appointment_datetime"])
@@ -221,12 +224,27 @@ class ChatbotTools:
             appointment = await self._book(when, json.loads(pending.text)["arguments"])
         elif name == "reschedule_appointment":
             appointment = await appointment_service.reschedule_existing(
-                appointment_id=key["appointment_id"], new_appointment_datetime=when
+                appointment_id=key["appointment_id"],
+                new_appointment_datetime=when,
+                booking_source=BookingSource.whatsapp_chat,
             )
+            event = ChatEvent(
+                action="rescheduled", at=utcnow(), from_datetime=existing.appointment_datetime, to_datetime=when
+            )
+            # Both rows: the old one says where it went, the new one where it came from.
+            await self._record(existing, event)
+            await self._record(appointment, event)
         else:
             appointment = await appointment_service.cancel(key["appointment_id"], reason="WhatsApp chat")
+            await self._record(appointment, ChatEvent(action="cancelled", at=utcnow()))
         logger.info("chatbot_appointment_changed", action=name, appointment_id=str(appointment.id))
         return {"success": True, "appointment": format_ist_human(appointment.appointment_datetime)}
+
+    async def _record(self, appointment: Appointment, event: ChatEvent) -> None:
+        # A $push only, so it cannot overwrite what the push sweeps write to the same row.
+        await Appointment.find_one(Appointment.id == appointment.id).update(
+            Push({Appointment.chat_events: event.model_dump()})
+        )
 
     async def _book(self, when: datetime, arguments: dict) -> Appointment:
         person = await self._person()
@@ -234,10 +252,11 @@ class ChatbotTools:
             # Only ever fills in a missing name, never renames a known patient.
             person = await person_repository.get_or_create_by_phone(self.phone_number, arguments.get("full_name"))
         concern = str(arguments.get("concern") or "").strip()[:500]
-        return await appointment_service.book_first_time(
+        appointment = await appointment_service.book_first_time(
             person_id=str(person.id),
             appointment_datetime=when,
-            # There is no separate source for chat yet; the note says where it came from.
-            booking_source=BookingSource.inbound_call,
+            booking_source=BookingSource.whatsapp_chat,
             notes=f"Booked via WhatsApp chat. {concern}".strip(),
         )
+        await self._record(appointment, ChatEvent(action="booked", at=utcnow(), concern=concern or None))
+        return appointment

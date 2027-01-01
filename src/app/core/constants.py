@@ -17,6 +17,7 @@ class AppointmentStatus(str, Enum):
 
 
 class BookingSource(str, Enum):
+    whatsapp_chat = "whatsapp_chat"
     inbound_call = "inbound_call"
     admin_scheduled_call = "admin_scheduled_call"
     # Booked by the agent during the automatic call placed after a website form submission.

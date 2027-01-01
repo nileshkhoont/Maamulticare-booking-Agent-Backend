@@ -467,6 +467,15 @@ class BookAppointmentRequest(BaseModel):
     full_name: OptionalToolStr = None
 
 
+async def _booking_source(call_ref: str | None) -> BookingSource:
+    source_schedule = await _source_schedule(call_ref)
+    if source_schedule is None:
+        return BookingSource.inbound_call
+    if source_schedule.call_purpose == CallPurpose.web_enquiry:
+        return BookingSource.web_enquiry_call
+    return BookingSource.admin_scheduled_call
+
+
 @router.post("/book-appointment", response_model=ToolResponse)
 async def book_appointment(payload: BookAppointmentRequest) -> ToolResponse:
     try:
@@ -479,14 +488,7 @@ async def book_appointment(payload: BookAppointmentRequest) -> ToolResponse:
     # call_schedules id as call_ref (set at dispatch time, before the call existed), so its
     # presence is what marks the call as outbound — previously every appointment was hardcoded
     # "inbound_call", even ones the agent booked during an admin-scheduled call.
-    booking_source = BookingSource.inbound_call
-    source_schedule = await _source_schedule(payload.call_ref)
-    if source_schedule:
-        booking_source = (
-            BookingSource.web_enquiry_call
-            if source_schedule.call_purpose == CallPurpose.web_enquiry
-            else BookingSource.admin_scheduled_call
-        )
+    booking_source = await _booking_source(payload.call_ref)
 
     try:
         appointment = await appointment_service.book_first_time(
@@ -555,6 +557,7 @@ async def reschedule_appointment(payload: RescheduleAppointmentRequest) -> ToolR
             appointment_id=appointment_id,
             new_appointment_datetime=payload.new_appointment_datetime,
             pending_call_ref=payload.interaction_id or payload.call_ref,
+            booking_source=await _booking_source(payload.call_ref),
         )
     except AppError as exc:
         return ToolResponse(success=False, message=exc.message)

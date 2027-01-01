@@ -1,7 +1,9 @@
 from datetime import datetime
+from typing import Literal
 
 import pymongo
 from beanie import Indexed
+from pydantic import BaseModel
 
 from app.core.constants import (
     AppointmentStatus,
@@ -13,6 +15,16 @@ from app.core.constants import (
 from app.db.base import TimestampedDocument
 
 
+class ChatEvent(BaseModel):
+    """Something the patient did to this appointment in the WhatsApp chat, for the admin to see."""
+
+    action: Literal["booked", "rescheduled", "cancelled"]
+    at: datetime
+    from_datetime: datetime | None = None  # rescheduled only
+    to_datetime: datetime | None = None  # rescheduled only
+    concern: str | None = None  # booked only
+
+
 class Appointment(TimestampedDocument):
     person_id: Indexed(str)  # ref persons._id
     appointment_datetime: Indexed(datetime)  # combined date+time, stored in UTC
@@ -21,6 +33,7 @@ class Appointment(TimestampedDocument):
     booking_source: BookingSource
     original_appointment_id: str | None = None  # self-ref — reschedule chain
     notes: str | None = None
+    chat_events: list[ChatEvent] = []
     created_by_call_id: str | None = None  # ref calls._id — which call resulted in this booking
     # Which call booked this, captured at booking time from values the voice platform fills in —
     # never LLM-supplied: the call's Interaction ID when the agent's tool sends it (main agent),

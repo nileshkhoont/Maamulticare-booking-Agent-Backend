@@ -64,10 +64,17 @@ async def test_book_reschedule_cancel(business_config: BusinessConfig):
     )
     assert moved["success"], moved
 
+    old = await Appointment.get(appointment.id)
     current = (await _turn()._upcoming())[0]
+    assert appointment.booking_source == current.booking_source == "whatsapp_chat"
+    assert [e.action for e in old.chat_events] == ["booked", "rescheduled"]
+    assert old.chat_events[0].concern == "knee pain"
+    assert [e.action for e in current.chat_events] == ["rescheduled"]
+    assert current.chat_events[0].from_datetime == old.appointment_datetime
     cancelled = await _confirmed("cancel_appointment", {"appointment_id": str(current.id)})
     assert cancelled["success"], cancelled
     assert await _turn()._upcoming() == []
+    assert [e.action for e in (await Appointment.get(current.id)).chat_events] == ["rescheduled", "cancelled"]
 
 
 @pytest.mark.asyncio

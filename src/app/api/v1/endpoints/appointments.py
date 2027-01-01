@@ -40,6 +40,7 @@ def _to_out(appointment: Appointment, person: Person | None = None) -> Appointme
         booking_source=appointment.booking_source,
         original_appointment_id=appointment.original_appointment_id,
         notes=appointment.notes,
+        chat_events=appointment.chat_events,
         created_by_call_id=appointment.created_by_call_id,
         day_before_response=appointment.day_before_response,
         day_before_responded_at=appointment.day_before_responded_at,
