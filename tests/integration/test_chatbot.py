@@ -20,7 +20,7 @@ PHONE = "919876543210"
 
 @pytest.fixture
 def bot(monkeypatch):
-    ask = AsyncMock(return_value="We are in Nikol, Ahmedabad.")
+    ask = AsyncMock(return_value={"content": "We are in Nikol, Ahmedabad.", "tool_calls": []})
     send = AsyncMock()
     monkeypatch.setattr(settings, "chatbot_enabled", True)
     monkeypatch.setattr(module.sarvam_chat_client, "complete", ask)
@@ -57,7 +57,7 @@ async def test_question_is_answered_and_history_kept(client: AsyncClient, bot):
     assert messages[0]["role"] == "system"
     assert "Maa MultiCare Hospital" in messages[0]["content"]
     assert [m["role"] for m in messages[1:]] == ["user", "assistant", "user"]
-    assert messages[-1]["content"] == "And the fee?"
+    assert messages[-1]["content"] == "And the fee?\n\n(Instruction: reply only in English.)"
 
 
 @pytest.mark.asyncio
@@ -124,7 +124,7 @@ async def test_sarvam_chat_request_and_response(monkeypatch):
 
     _fake_transport(monkeypatch, chat_module, handler)
 
-    assert await chat_module.sarvam_chat_client.complete([{"role": "user", "content": "hi"}]) == "Hello"
+    assert (await chat_module.sarvam_chat_client.complete([{"role": "user", "content": "hi"}]))["content"] == "Hello"
     assert seen[0].headers["api-subscription-key"] == settings.sarvam_chat_api_key
     assert json.loads(seen[0].content)["model"] == "sarvam-105b-conversations"
 

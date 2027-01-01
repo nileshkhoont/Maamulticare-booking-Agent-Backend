@@ -17,7 +17,8 @@ class SarvamChatError(Exception):
 
 
 class SarvamChatClient:
-    async def complete(self, messages: list[dict[str, str]]) -> str:
+    async def complete(self, messages: list[dict], tools: list[dict] | None = None) -> dict:
+        """Returns the assistant message: text in "content", or "tool_calls" to run first."""
         if not settings.sarvam_chat_api_key:
             raise SarvamChatError("SARVAM_CHAT_API_KEY is not configured")
 
@@ -27,6 +28,8 @@ class SarvamChatClient:
             "temperature": 0.2,  # low: answers should stick to the hospital facts
             "max_tokens": 700,
         }
+        if tools:
+            body["tools"] = tools
         headers = {"api-subscription-key": settings.sarvam_chat_api_key}
         try:
             async with httpx.AsyncClient(timeout=30.0) as client:
@@ -37,12 +40,15 @@ class SarvamChatClient:
         if response.status_code >= 400:
             raise SarvamChatError(f"Sarvam chat returned {response.status_code}: {response.text[:500]}")
         try:
-            content = response.json()["choices"][0]["message"]["content"]
-        except (ValueError, KeyError, IndexError, TypeError) as exc:
+            message = response.json()["choices"][0]["message"]
+            content = message.get("content")
+            tool_calls = message.get("tool_calls")
+        except (ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
             raise SarvamChatError("Sarvam chat response had no message") from exc
-        if not isinstance(content, str) or not content.strip():
+        content = content.strip() if isinstance(content, str) else ""
+        if not content and not tool_calls:
             raise SarvamChatError("Sarvam chat returned an empty reply")
-        return content.strip()
+        return {"content": content, "tool_calls": tool_calls or []}
 
 
 sarvam_chat_client = SarvamChatClient()
